@@ -1,0 +1,28 @@
+[package]
+name = "mitsume-ggml"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform ggml runtime (CPU AVX2/AVX-512/NEON + CUDA/Vulkan/Metal) for mitsume-v1 with full MLX parity"
+
+[lib]
+name = "mitsume_ggml"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[[bin]]
+name = "mitsume-ggml-eval"
+path = "src/bin/mitsume-ggml-eval.rs"
+
+[features]
+default = []
+metal = []
+cuda = []
+vulkan = []
+
+[dependencies]
+mitsume-core.workspace = true
+memmap2.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libc = "0.2"

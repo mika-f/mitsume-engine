@@ -1,0 +1,13 @@
+[package]
+name = "mitsume-ffi"
+description = "C interface to the mitsume engine (include/mitsume.h)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "mitsume_ffi"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+mitsume-core.workspace = true

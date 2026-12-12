@@ -1,0 +1,12 @@
+[package]
+name = "mitsume-core"
+description = "Core Japanese kana-kanji conversion engine: compact dictionary, lattice construction, Semi-Markov CRF decoding, self-conditioning, and 3-tier bidirectional LM planning"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+memmap2.workspace = true
+rustc-hash.workspace = true
+serde_json.workspace = true
+unicode-normalization.workspace = true

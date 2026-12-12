@@ -50,6 +50,7 @@ cargo build --release --workspace
 
 Pick a model size from the [Mitsume v1 Collection](https://huggingface.co/collections/sizumita/mitsume-v1-6b1ca3bedfee51678d8102e6):
 
+- **`mitsume-v1-nano`** (9.96M, 18.9 MB, 85.5% AJIMEE Acc@1, ~11.2 ms p50 on M4 CPU / ~8.1 ms x86) — ultra-compact sub-10M bundle for mobile/edge and minimal memory footprint.
 - **`mitsume-v1-xsmall`** (27.6M, 90.0% AJIMEE Acc@1, ~10.7 ms p50 on M4 CPU) — best for ultra-low-latency CPU live typing.
 - **`mitsume-v1-small`** (47.7M, 91.0% AJIMEE Acc@1, ~18.3 ms p50 on M4 CPU) — balanced accuracy and speed (shared bidirectional CharLM).
 - **`mitsume-v1-medium`** (252.5M, 95.5% AJIMEE Acc@1, ~33.5 ms p50 on M4 CPU) — highest conversion accuracy (separate forward + reverse CharLMs).

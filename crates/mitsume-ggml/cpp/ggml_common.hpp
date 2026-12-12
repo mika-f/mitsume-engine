@@ -419,6 +419,212 @@ inline bool load_matrix_f32(
     return false;
 }
 
+/// Fold optional low-rank LoRA delta `B [rows, r] @ A [r, cols]` into row-major `w [rows, cols]`.
+inline bool apply_optional_lora_f32(
+    const std::unordered_map<std::string, MgTensorView> & tmap,
+    const std::string & layer_prefix,
+    const std::string & proj_name,
+    int64_t rows,
+    int64_t cols,
+    std::vector<float> & w,
+    std::string & err
+) {
+    const std::string a_name = layer_prefix + proj_name + "_a.weight";
+    const std::string b_name = layer_prefix + proj_name + "_b.weight";
+    auto it_a = tmap.find(a_name);
+    auto it_b = tmap.find(b_name);
+    if (it_a == tmap.end() && it_b == tmap.end()) return true;
+    if (it_a == tmap.end() || it_b == tmap.end()) {
+        err = "charlm mismatched LoRA pair for " + layer_prefix + proj_name;
+        return false;
+    }
+    const MgTensorView & va = it_a->second;
+    const MgTensorView & vb = it_b->second;
+    if (va.ndim != 2 || vb.ndim != 2 || va.shape[1] != cols || vb.shape[0] != rows || va.shape[0] != vb.shape[1]) {
+        err = "charlm bad LoRA shape for " + layer_prefix + proj_name;
+        return false;
+    }
+    const int64_t r = va.shape[0];
+    const std::vector<float> a = view_to_f32(va); // [r, cols]
+    const std::vector<float> b = view_to_f32(vb); // [rows, r]
+    for (int64_t o = 0; o < rows; ++o) {
+        float * w_row = w.data() + (size_t)o * (size_t)cols;
+        const float * b_row = b.data() + (size_t)o * (size_t)r;
+        for (int64_t k = 0; k < r; ++k) {
+            const float bk = b_row[k];
+            const float * a_row = a.data() + (size_t)k * (size_t)cols;
+            for (int64_t i = 0; i < cols; ++i) {
+                w_row[i] += bk * a_row[i];
+            }
+        }
+    }
+    return true;
+}
+
+/// Load CharLM embedding table into FP32 [emb_rows, emb_dim], supporting BOTH:
+/// - Standard or factorized tied embedding (`emb.weight [V, E]`)
+/// - 2-Band Adaptive Tied Embedding (`emb_head.weight [C, D]` + `emb_tail.weight [V-C, Td]` + `emb_tail_proj.weight [D, Td]`)
+///   expanded once at model load into `[V, D]` so all inference hot paths stay uniform and zero-overhead.
+inline bool load_charlm_emb_f32(
+    const std::unordered_map<std::string, MgTensorView> & tmap,
+    int32_t D,
+    std::vector<float> & emb_f32,
+    int32_t & emb_rows,
+    int32_t & emb_dim,
+    std::string & err
+) {
+    auto it_std = tmap.find("emb.weight");
+    if (it_std != tmap.end()) {
+        emb_f32 = view_to_f32(it_std->second);
+        emb_rows = (int32_t)it_std->second.shape[0];
+        emb_dim = (int32_t)it_std->second.shape[1];
+        return true;
+    }
+    auto it_h = tmap.find("emb_head.weight");
+    auto it_t = tmap.find("emb_tail.weight");
+    auto it_p = tmap.find("emb_tail_proj.weight");
+    if (it_h == tmap.end() || it_t == tmap.end() || it_p == tmap.end()) {
+        err = "charlm missing emb.weight (or adaptive emb_head/emb_tail/emb_tail_proj)";
+        return false;
+    }
+    const MgTensorView & vh = it_h->second;
+    const MgTensorView & vt = it_t->second;
+    const MgTensorView & vp = it_p->second;
+    if (vh.ndim != 2 || vt.ndim != 2 || vp.ndim != 2 ||
+        vh.shape[1] != D || vp.shape[0] != D || vp.shape[1] != vt.shape[1]) {
+        err = "charlm bad adaptive embedding shapes";
+        return false;
+    }
+    const int32_t cut = (int32_t)vh.shape[0];
+    const int32_t n_tail = (int32_t)vt.shape[0];
+    const int32_t td = (int32_t)vt.shape[1];
+    const std::vector<float> h_f = view_to_f32(vh);
+    const std::vector<float> t_f = view_to_f32(vt);
+    const std::vector<float> p_f = view_to_f32(vp); // [D, td]
+    emb_rows = cut + n_tail;
+    emb_dim = D;
+    emb_f32.resize((size_t)emb_rows * (size_t)D);
+    std::memcpy(emb_f32.data(), h_f.data(), h_f.size() * sizeof(float));
+    // tail_full[r, d] = sum_k t_f[r, k] * p_f[d, k]
+    for (int32_t r = 0; r < n_tail; ++r) {
+        const float * trow = t_f.data() + (size_t)r * (size_t)td;
+        float * out = emb_f32.data() + (size_t)(cut + r) * (size_t)D;
+        for (int32_t d = 0; d < D; ++d) {
+            const float * prow = p_f.data() + (size_t)d * (size_t)td;
+            float acc = 0.0f;
+            for (int32_t k = 0; k < td; ++k) acc += trow[k] * prow[k];
+            out[d] = acc;
+        }
+    }
+    return true;
+}
+
+/// Load one CharLM Transformer layer `l` into FP32 vectors, supporting:
+/// - Standard unique layers (`blocks.{l}.*`) & Relaxed Recursive / Sandwich-Loop (`layer_map` + `layers.{l}.*` + LoRA)
+/// - LayerNorm (`ln1.bias` present) or RMSNorm (`ln1.bias` absent)
+/// - MHA or GQA (`qkv_out = (heads + 2 * kv_heads) * hd`)
+/// - GELU FFN (`fc1/fc2`) or SwiGLU FFN (`fc_gate/fc_up/fc_down`, where `w_fc1` receives `fc_up` and `w_fc2` receives `fc_down`)
+inline bool load_charlm_layer_f32(
+    const std::unordered_map<std::string, MgTensorView> & tmap,
+    int32_t l,
+    int32_t D,
+    int32_t qkv_out,
+    int32_t F,
+    const int32_t * layer_map,
+    int32_t layer_map_len,
+    bool use_rmsnorm,
+    bool is_swiglu,
+    std::vector<float> & ln1_w,
+    std::vector<float> & ln1_b,
+    std::vector<float> & ln2_w,
+    std::vector<float> & ln2_b,
+    std::vector<float> & w_qkv,
+    std::vector<float> & w_proj,
+    std::vector<float> & w_fc_gate,
+    std::vector<float> & w_fc1,
+    std::vector<float> & w_fc2,
+    std::string & err
+) {
+    auto get_req = [&](const std::string & name) -> const MgTensorView * {
+        auto it = tmap.find(name);
+        if (it == tmap.end()) {
+            err = "charlm missing tensor: " + name;
+            return nullptr;
+        }
+        return &it->second;
+    };
+    const std::string std_pfx = "blocks." + std::to_string(l) + ".";
+    const bool is_recursive = (tmap.find(std_pfx + "ln1.weight") == tmap.end() &&
+                               tmap.find("layers." + std::to_string(l) + ".ln1.weight") != tmap.end());
+    std::string ln_pfx = std_pfx;
+    std::string blk_pfx = std_pfx;
+    if (is_recursive) {
+        int32_t n_unique = 0;
+        while (tmap.find("blocks." + std::to_string(n_unique) + ".qkv.weight") != tmap.end()) {
+            ++n_unique;
+        }
+        if (n_unique <= 0) {
+            err = "charlm recursive model has no blocks.0.qkv.weight";
+            return false;
+        }
+        const int32_t bi = (layer_map && l < layer_map_len) ? layer_map[l] : (l % n_unique);
+        ln_pfx = "layers." + std::to_string(l) + ".";
+        blk_pfx = "blocks." + std::to_string(bi) + ".";
+    }
+    const MgTensorView * v_ln1w = get_req(ln_pfx + "ln1.weight");
+    const MgTensorView * v_ln2w = get_req(ln_pfx + "ln2.weight");
+    if (!v_ln1w || !v_ln2w) return false;
+    ln1_w = view_to_f32(*v_ln1w);
+    ln2_w = view_to_f32(*v_ln2w);
+    if (!use_rmsnorm) {
+        const MgTensorView * v_ln1b = get_req(ln_pfx + "ln1.bias");
+        const MgTensorView * v_ln2b = get_req(ln_pfx + "ln2.bias");
+        if (!v_ln1b || !v_ln2b) return false;
+        ln1_b = view_to_f32(*v_ln1b);
+        ln2_b = view_to_f32(*v_ln2b);
+    } else {
+        ln1_b.clear();
+        ln2_b.clear();
+    }
+
+    if (!load_matrix_f32(tmap, blk_pfx + "qkv",  (int64_t)qkv_out, D, w_qkv,  err) ||
+        !load_matrix_f32(tmap, blk_pfx + "proj", (int64_t)D,       D, w_proj, err)) {
+        return false;
+    }
+    if (is_swiglu) {
+        if (!load_matrix_f32(tmap, blk_pfx + "fc_gate", (int64_t)F, D, w_fc_gate, err) ||
+            !load_matrix_f32(tmap, blk_pfx + "fc_up",   (int64_t)F, D, w_fc1,     err) ||
+            !load_matrix_f32(tmap, blk_pfx + "fc_down", (int64_t)D, F, w_fc2,     err)) {
+            return false;
+        }
+    } else {
+        w_fc_gate.clear();
+        if (!load_matrix_f32(tmap, blk_pfx + "fc1", (int64_t)F, D, w_fc1, err) ||
+            !load_matrix_f32(tmap, blk_pfx + "fc2", (int64_t)D, F, w_fc2, err)) {
+            return false;
+        }
+    }
+    if (is_recursive) {
+        if (!apply_optional_lora_f32(tmap, ln_pfx, "qkv",  (int64_t)qkv_out, D, w_qkv,  err) ||
+            !apply_optional_lora_f32(tmap, ln_pfx, "proj", (int64_t)D,       D, w_proj, err)) {
+            return false;
+        }
+        if (is_swiglu) {
+            if (!apply_optional_lora_f32(tmap, ln_pfx, "fc_gate", (int64_t)F, D, w_fc_gate, err) ||
+                !apply_optional_lora_f32(tmap, ln_pfx, "fc_up",   (int64_t)F, D, w_fc1,     err) ||
+                !apply_optional_lora_f32(tmap, ln_pfx, "fc_down", (int64_t)D, F, w_fc2,     err)) {
+                return false;
+            }
+        } else {
+            if (!apply_optional_lora_f32(tmap, ln_pfx, "fc1", (int64_t)F, D, w_fc1, err) ||
+                !apply_optional_lora_f32(tmap, ln_pfx, "fc2", (int64_t)D, F, w_fc2, err)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 /// Upload a 2D/1D float32 weight matrix into a ggml backend tensor (with parallel quantization for large 2D weights).
 inline void upload_tensor_f32(ggml_tensor * t, const float * src) {
     const int64_t nrows = ggml_nrows(t);
@@ -458,7 +664,7 @@ inline void upload_tensor_f32(ggml_tensor * t, const float * src) {
 
 /// Exact LayerNorm(x, w, b, eps=1e-5) over ne[0].
 inline ggml_tensor * layer_norm(ggml_context * ctx, ggml_tensor * x, ggml_tensor * w, ggml_tensor * b, float eps = 1e-5f) {
-    ggml_tensor * y = ggml_norm(ctx, x, eps);
+    ggml_tensor * y = b ? ggml_norm(ctx, x, eps) : ggml_rms_norm(ctx, x, 1e-6f);
     if (w) y = ggml_mul(ctx, y, w);
     if (b) y = ggml_add(ctx, y, b);
     return y;

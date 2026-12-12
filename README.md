@@ -27,6 +27,7 @@
 
 | Model | Total Params | FP16 Size | AJIMEE Bench (Acc@1) | CER | CPU p50 (Apple M4) | Pre-Quantized MLX Variant |
 |---|---:|---:|---:|---:|---:|---|
+| [`mitsume-v1-nano`](https://huggingface.co/sizumita/mitsume-v1-nano) | 9.96M | 18.9 MB | **85.5%** | 1.61% | **11.2 ms** | — *(already 18.9 MB FP16)* |
 | [`mitsume-v1-xsmall`](https://huggingface.co/sizumita/mitsume-v1-xsmall) | 27.6M | 50.9 MB | **90.0%** | 1.33% | **10.7 ms** | [`mitsume-v1-xsmall-mlx`](https://huggingface.co/sizumita/mitsume-v1-xsmall-mlx) (INT8, 34.0 MB, 89.0%) |
 | [`mitsume-v1-small`](https://huggingface.co/sizumita/mitsume-v1-small) | 47.7M | 83.5 MB | **91.0%** | 1.09% | **18.3 ms** | [`mitsume-v1-small-mlx`](https://huggingface.co/sizumita/mitsume-v1-small-mlx) (INT8, 55.4 MB, 90.5%) |
 | [`mitsume-v1-medium`](https://huggingface.co/sizumita/mitsume-v1-medium) | 252.5M | 422.5 MB | **95.5%** | 0.49% | **33.5 ms** | [`mitsume-v1-medium-mlx`](https://huggingface.co/sizumita/mitsume-v1-medium-mlx) (INT4, 189.6 MB, 95.0%) |

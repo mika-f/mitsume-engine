@@ -65,6 +65,7 @@ typedef struct MgCharLMConfig {
     int32_t d_model;
     int32_t layers;
     int32_t heads;
+    int32_t kv_heads;
     int32_t ffn;
     int32_t vocab_size;
     int32_t output_vocab_size;
@@ -74,6 +75,8 @@ typedef struct MgCharLMConfig {
     int32_t quant_mode;
     int32_t device_mode;
     int32_t n_threads;
+    int32_t layer_map_len;
+    int32_t layer_map[64];
 } MgCharLMConfig;
 
 // ---------- Pruner API ----------

@@ -110,12 +110,18 @@ struct DirectLMBlock {
 struct DirectSme2CharLM {
     MgCharLMConfig cfg{};
     int32_t emb_rows = 0;
+    int32_t emb_dim = 0;
     int32_t out_vocab = 0;
+    int32_t kv_heads = 0;
+    bool use_rmsnorm = false;
+    bool is_swiglu = false;
     std::string backend_label;
 
-    std::vector<float> emb_f32;  // [emb_rows, D]
+    std::vector<float> emb_f32;       // [emb_rows, emb_dim]
+    std::vector<float> emb_proj_f32;  // [D, emb_dim] when emb_dim != D (empty otherwise)
     std::vector<float> norm_w, norm_b;
-    Sme2PackedWeight emb_head;   // [out_vocab, D]
+    Sme2PackedWeight emb_proj_out;    // [emb_dim, D] when emb_dim != D
+    Sme2PackedWeight emb_head;        // [out_vocab, emb_dim]
     std::vector<DirectLMBlock> blocks;
 
     // Precomputed NeoX RoPE cos/sin tables [1024, hd/2]
@@ -148,10 +154,13 @@ struct DirectSme2CharLM {
     std::vector<float> attn_buf;
     std::vector<float> tmp_d_buf;
     std::vector<float> hid_buf;
+    std::vector<float> hid2_buf;
     std::vector<float> scores_buf;
     std::vector<float> k_full_buf;
     std::vector<float> v_full_buf;
     std::vector<float> u_states_buf;
+    std::vector<float> emb_tmp_buf;
+    std::vector<float> u_low_buf;
     std::vector<float> logits_buf;
 
     bool init(const MgCharLMConfig & c, const TensorMap & tmap, std::string & err) {
@@ -182,16 +191,38 @@ struct DirectSme2CharLM {
             return &it->second;
         };
 
-        const MgTensorView * v_emb = get_req("emb.weight");
         const MgTensorView * v_nw = get_req("norm.weight");
-        const MgTensorView * v_nb = get_req("norm.bias");
-        if (!v_emb || !v_nw || !v_nb) return false;
+        if (!v_nw) return false;
+        if (!load_charlm_emb_f32(tmap, D, emb_f32, emb_rows, emb_dim, err)) return false;
 
-        emb_f32 = view_to_f32(*v_emb);
-        emb_rows = (int32_t)v_emb->shape[0];
+        kv_heads = (cfg.kv_heads > 0 ? cfg.kv_heads : H);
+        if (H % kv_heads != 0) {
+            err = "charlm heads not divisible by kv_heads";
+            return false;
+        }
+        use_rmsnorm = (tmap.find("norm.bias") == tmap.end());
+        is_swiglu = (tmap.find("blocks.0.fc_gate.weight") != tmap.end());
+
         out_vocab = std::min(emb_rows, cfg.output_vocab_size);
         norm_w = view_to_f32(*v_nw);
-        norm_b = view_to_f32(*v_nb);
+        if (!use_rmsnorm) {
+            const MgTensorView * v_nb = get_req("norm.bias");
+            if (!v_nb) return false;
+            norm_b = view_to_f32(*v_nb);
+        } else {
+            norm_b.clear();
+        }
+
+        if (emb_dim != D) {
+            if (!load_matrix_f32(tmap, "emb_proj", (int64_t)D, (int64_t)emb_dim, emb_proj_f32, err)) return false;
+            std::vector<float> ep_t((size_t)emb_dim * D);
+            for (int32_t d = 0; d < D; ++d) {
+                for (int32_t e = 0; e < emb_dim; ++e) {
+                    ep_t[(size_t)e * D + d] = emb_proj_f32[(size_t)d * emb_dim + e];
+                }
+            }
+            emb_proj_out.pack_nxk_f32(ep_t.data(), (size_t)emb_dim, (size_t)D, use_sme2);
+        }
 
         // Precompute RoPE cos/sin table
         const int32_t half = hd / 2;
@@ -206,32 +237,32 @@ struct DirectSme2CharLM {
             }
         }
 
-        // Pack all layer weights + output vocab head
-        emb_head.pack_nxk_f32(emb_f32.data(), (size_t)out_vocab, (size_t)D, use_sme2);
+        // Pack all layer weights + output vocab head ([out_vocab, emb_dim])
+        emb_head.pack_nxk_f32(emb_f32.data(), (size_t)out_vocab, (size_t)emb_dim, use_sme2);
 
         const int32_t F = cfg.ffn;
+        const int32_t qkv_out = (H + 2 * kv_heads) * hd;
         blocks.resize(L);
         for (int32_t l = 0; l < L; ++l) {
-            std::string pfx = "blocks." + std::to_string(l) + ".";
-            const MgTensorView * ln1w = get_req(pfx + "ln1.weight");
-            const MgTensorView * ln1b = get_req(pfx + "ln1.bias");
-            const MgTensorView * ln2w = get_req(pfx + "ln2.weight");
-            const MgTensorView * ln2b = get_req(pfx + "ln2.bias");
-            if (!ln1w || !ln1b || !ln2w || !ln2b) return false;
-
             auto & blk = blocks[l];
-            blk.ln1_w = view_to_f32(*ln1w);
-            blk.ln1_b = view_to_f32(*ln1b);
-            blk.ln2_w = view_to_f32(*ln2w);
-            blk.ln2_b = view_to_f32(*ln2b);
-            std::vector<float> w_qkv, w_prj, w_fc1, w_fc2;
-            if (!load_matrix_f32(tmap, pfx + "qkv",  3 * (int64_t)D, D, w_qkv, err)) return false;
-            if (!load_matrix_f32(tmap, pfx + "proj", (int64_t)D,     D, w_prj, err)) return false;
-            if (!load_matrix_f32(tmap, pfx + "fc1",  (int64_t)F,     D, w_fc1, err)) return false;
-            if (!load_matrix_f32(tmap, pfx + "fc2",  (int64_t)D,     F, w_fc2, err)) return false;
-            blk.qkv.pack_nxk_f32(w_qkv.data(), (size_t)(3 * D), (size_t)D, use_sme2);
+            std::vector<float> w_qkv, w_prj, w_fc_gate, w_fc1, w_fc2;
+            if (!load_charlm_layer_f32(tmap, l, D, qkv_out, F,
+                                       cfg.layer_map_len > 0 ? cfg.layer_map : nullptr, cfg.layer_map_len,
+                                       use_rmsnorm, is_swiglu,
+                                       blk.ln1_w, blk.ln1_b, blk.ln2_w, blk.ln2_b,
+                                       w_qkv, w_prj, w_fc_gate, w_fc1, w_fc2, err)) {
+                return false;
+            }
+            blk.qkv.pack_nxk_f32(w_qkv.data(), (size_t)qkv_out, (size_t)D, use_sme2);
             blk.proj.pack_nxk_f32(w_prj.data(), (size_t)D, (size_t)D, use_sme2);
-            blk.fc1.pack_nxk_f32(w_fc1.data(), (size_t)F, (size_t)D, use_sme2);
+            if (is_swiglu) {
+                std::vector<float> w_gu((size_t)(2 * F) * D);
+                std::memcpy(w_gu.data(), w_fc_gate.data(), w_fc_gate.size() * sizeof(float));
+                std::memcpy(w_gu.data() + w_fc_gate.size(), w_fc1.data(), w_fc1.size() * sizeof(float));
+                blk.fc1.pack_nxk_f32(w_gu.data(), (size_t)(2 * F), (size_t)D, use_sme2);
+            } else {
+                blk.fc1.pack_nxk_f32(w_fc1.data(), (size_t)F, (size_t)D, use_sme2);
+            }
             blk.fc2.pack_nxk_f32(w_fc2.data(), (size_t)D, (size_t)F, use_sme2);
         }
         return true;
@@ -319,11 +350,35 @@ struct DirectSme2CharLM {
         }
     }
 
+    static inline void rmsnorm_row_f32(const float * x, int32_t D, const float * w, float * out) {
+        float ss = 0.0f;
+        for (int32_t i = 0; i < D; ++i) ss += x[i] * x[i];
+        const float inv = 1.0f / std::sqrt(ss / (float)D + 1e-6f);
+        for (int32_t i = 0; i < D; ++i) out[i] = x[i] * inv * w[i];
+    }
+
+    static inline void add_and_rmsnorm_row_f32(float * x, const float * delta, int32_t D, const float * w, float * out) {
+        float ss = 0.0f;
+        for (int32_t i = 0; i < D; ++i) {
+            float v = x[i] + delta[i];
+            x[i] = v;
+            ss += v * v;
+        }
+        const float inv = 1.0f / std::sqrt(ss / (float)D + 1e-6f);
+        for (int32_t i = 0; i < D; ++i) out[i] = x[i] * inv * w[i];
+    }
+
     static inline void layernorm_rows(const float * x, int32_t rows, int32_t D,
                                       const float * w, const float * b, float * out) {
         parallel_for_chunks(rows, 256, [&](int32_t r0, int32_t r1) {
-            for (int32_t r = r0; r < r1; ++r) {
-                layernorm_row_f32(x + (size_t)r * D, D, w, b, out + (size_t)r * D);
+            if (b) {
+                for (int32_t r = r0; r < r1; ++r) {
+                    layernorm_row_f32(x + (size_t)r * D, D, w, b, out + (size_t)r * D);
+                }
+            } else {
+                for (int32_t r = r0; r < r1; ++r) {
+                    rmsnorm_row_f32(x + (size_t)r * D, D, w, out + (size_t)r * D);
+                }
             }
         });
     }
@@ -463,7 +518,10 @@ struct DirectSme2CharLM {
     ) {
         const int32_t D = cfg.d_model;
         const int32_t H = cfg.heads;
+        const int32_t KV = kv_heads;
+        const int32_t kv_group = H / KV;
         const int32_t hd = D / H;
+        const int32_t qkv_stride = (H + 2 * KV) * hd;
         const int32_t F = cfg.ffn;
         const int32_t L = cfg.layers;
         const int32_t T_kv = P + R + T;
@@ -474,13 +532,14 @@ struct DirectSme2CharLM {
         const size_t td = (size_t)T * D;
         if (x_buf.size() < td) x_buf.resize(td);
         if (norm_buf.size() < td) norm_buf.resize(td);
-        if (qkv_buf.size() < td * 3) qkv_buf.resize(td * 3);
+        if (qkv_buf.size() < (size_t)T * qkv_stride) qkv_buf.resize((size_t)T * qkv_stride);
         if (attn_buf.size() < td) attn_buf.resize(td);
         if (tmp_d_buf.size() < td) tmp_d_buf.resize(td);
         if (hid_buf.size() < (size_t)T * F) hid_buf.resize((size_t)T * F);
+        if (is_swiglu && hid2_buf.size() < (size_t)T * 2 * F) hid2_buf.resize((size_t)T * 2 * F);
         if (scores_buf.size() < (size_t)H * T * T_kv) scores_buf.resize((size_t)H * T * T_kv);
         if (has_kv) {
-            const size_t kv_sz = (size_t)H * T_kv * hd;
+            const size_t kv_sz = (size_t)KV * T_kv * hd;
             if (k_full_buf.size() < kv_sz) k_full_buf.resize(kv_sz);
             if (v_full_buf.size() < kv_sz) v_full_buf.resize(kv_sz);
         }
@@ -489,10 +548,22 @@ struct DirectSme2CharLM {
             out_v->resize(L);
         }
 
-        // Token embedding lookup
-        for (int32_t t = 0; t < T; ++t) {
-            int32_t tid = std::clamp(ids[t], 0, emb_rows - 1);
-            std::memcpy(x_buf.data() + (size_t)t * D, emb_f32.data() + (size_t)tid * D, (size_t)D * sizeof(float));
+        // Token embedding lookup (direct copy or factorized emb_dim -> d_model projection)
+        if (emb_dim == D) {
+            for (int32_t t = 0; t < T; ++t) {
+                int32_t tid = std::clamp(ids[t], 0, emb_rows - 1);
+                std::memcpy(x_buf.data() + (size_t)t * D, emb_f32.data() + (size_t)tid * D, (size_t)D * sizeof(float));
+            }
+        } else {
+            const size_t te = (size_t)T * emb_dim;
+            if (emb_tmp_buf.size() < te) emb_tmp_buf.resize(te);
+            for (int32_t t = 0; t < T; ++t) {
+                int32_t tid = std::clamp(ids[t], 0, emb_rows - 1);
+                std::memcpy(emb_tmp_buf.data() + (size_t)t * emb_dim,
+                            emb_f32.data() + (size_t)tid * emb_dim, (size_t)emb_dim * sizeof(float));
+            }
+            mitsume_cpu::cpu_sgemm_nt(T, D, emb_dim, 1.0f, emb_tmp_buf.data(), emb_dim,
+                                      emb_proj_f32.data(), emb_dim, 0.0f, x_buf.data(), D);
         }
 
         // Pre-index active (finite) mask columns ONCE for all L layers x H heads!
@@ -522,29 +593,31 @@ struct DirectSme2CharLM {
         for (int32_t l = 0; l < L; ++l) {
             const auto & blk = blocks[l];
 
-            // 1. LN1 + QKV
-            layernorm_rows(x_buf.data(), T, D, blk.ln1_w.data(), blk.ln1_b.data(), norm_buf.data());
+            // 1. LN1 / RMSNorm1 + QKV
+            layernorm_rows(x_buf.data(), T, D, blk.ln1_w.data(), blk.ln1_b.empty() ? nullptr : blk.ln1_b.data(), norm_buf.data());
             blk.qkv.matmul(norm_buf.data(), (size_t)T, qkv_buf.data(), lhs_scratch);
 
-            // 2. NeoX RoPE in-place on Q and K (SIMD, zero-copy)
+            // 2. NeoX RoPE in-place on Q [H] and K [KV]
             for (int32_t t = 0; t < T; ++t) {
                 const int32_t p = pos[t];
-                float * row = qkv_buf.data() + (size_t)t * 3 * D;
+                float * row = qkv_buf.data() + (size_t)t * qkv_stride;
                 for (int32_t h = 0; h < H; ++h) {
                     apply_rope_neox_inplace(row + (size_t)h * hd, hd, p);
-                    apply_rope_neox_inplace(row + D + (size_t)h * hd, hd, p);
+                }
+                for (int32_t kvh = 0; kvh < KV; ++kvh) {
+                    apply_rope_neox_inplace(row + D + (size_t)kvh * hd, hd, p);
                 }
             }
 
-            // 3. Multi-Head Attention: QK^T -> mask + softmax -> PV
+            // 3. Multi-Head / Grouped-Query Attention: QK^T -> mask + softmax -> PV
             if (!has_kv) {
-                // Zero-copy strided attention directly on qkv_buf!
                 auto run_kq_h = [&](int32_t h0, int32_t h1) {
                     for (int32_t h = h0; h < h1; ++h) {
+                        const int32_t kvh = h / kv_group;
                         const float * Qh = qkv_buf.data() + (size_t)h * hd;
-                        const float * Kh = qkv_buf.data() + D + (size_t)h * hd;
+                        const float * Kh = qkv_buf.data() + D + (size_t)kvh * hd;
                         float * Sh = scores_buf.data() + (size_t)h * T * T;
-                        mitsume_cpu::cpu_sgemm_nt(T, T, hd, attn_scale, Qh, 3 * D, Kh, 3 * D, 0.0f, Sh, T);
+                        mitsume_cpu::cpu_sgemm_nt(T, T, hd, attn_scale, Qh, qkv_stride, Kh, qkv_stride, 0.0f, Sh, T);
                     }
                 };
 #if !defined(__APPLE__)
@@ -556,50 +629,52 @@ struct DirectSme2CharLM {
                     run_kq_h(0, H);
                 }
             } else {
-                // Assemble contiguous per-head K_full, V_full [H, T_kv, hd] with sequential 1-pass read of qkv_buf!
+                // Assemble contiguous per-KV-head K_full, V_full [KV, T_kv, hd]
                 if (out_k && out_v) {
-                    (*out_k)[l].resize((size_t)H * T * hd);
-                    (*out_v)[l].resize((size_t)H * T * hd);
+                    (*out_k)[l].resize((size_t)KV * T * hd);
+                    (*out_v)[l].resize((size_t)KV * T * hd);
                 }
                 const size_t kv_cur_off = (size_t)(P + R) * hd;
                 if (P > 0 && pK && pV) {
-                    for (int32_t h = 0; h < H; ++h) {
-                        std::memcpy(k_full_buf.data() + (size_t)h * T_kv * hd, (*pK)[l].data() + (size_t)h * P * hd, (size_t)P * hd * sizeof(float));
-                        std::memcpy(v_full_buf.data() + (size_t)h * T_kv * hd, (*pV)[l].data() + (size_t)h * P * hd, (size_t)P * hd * sizeof(float));
+                    for (int32_t kvh = 0; kvh < KV; ++kvh) {
+                        std::memcpy(k_full_buf.data() + (size_t)kvh * T_kv * hd, (*pK)[l].data() + (size_t)kvh * P * hd, (size_t)P * hd * sizeof(float));
+                        std::memcpy(v_full_buf.data() + (size_t)kvh * T_kv * hd, (*pV)[l].data() + (size_t)kvh * P * hd, (size_t)P * hd * sizeof(float));
                     }
                 }
                 if (R > 0 && dK && dV) {
-                    for (int32_t h = 0; h < H; ++h) {
-                        std::memcpy(k_full_buf.data() + ((size_t)h * T_kv + P) * hd, (*dK)[l].data() + (size_t)h * d_stride_len * hd, (size_t)R * hd * sizeof(float));
-                        std::memcpy(v_full_buf.data() + ((size_t)h * T_kv + P) * hd, (*dV)[l].data() + (size_t)h * d_stride_len * hd, (size_t)R * hd * sizeof(float));
+                    for (int32_t kvh = 0; kvh < KV; ++kvh) {
+                        std::memcpy(k_full_buf.data() + ((size_t)kvh * T_kv + P) * hd, (*dK)[l].data() + (size_t)kvh * d_stride_len * hd, (size_t)R * hd * sizeof(float));
+                        std::memcpy(v_full_buf.data() + ((size_t)kvh * T_kv + P) * hd, (*dV)[l].data() + (size_t)kvh * d_stride_len * hd, (size_t)R * hd * sizeof(float));
                     }
                 }
+                const int32_t kv_dim = KV * hd;
                 for (int32_t t = 0; t < T; ++t) {
-                    const float * krow = qkv_buf.data() + (size_t)t * 3 * D + D;
-                    const float * vrow = krow + D;
-                    for (int32_t h = 0; h < H; ++h) {
-                        float * kh = k_full_buf.data() + (size_t)h * T_kv * hd + kv_cur_off + (size_t)t * hd;
-                        float * vh = v_full_buf.data() + (size_t)h * T_kv * hd + kv_cur_off + (size_t)t * hd;
-                        std::memcpy(kh, krow + (size_t)h * hd, (size_t)hd * sizeof(float));
-                        std::memcpy(vh, vrow + (size_t)h * hd, (size_t)hd * sizeof(float));
+                    const float * krow = qkv_buf.data() + (size_t)t * qkv_stride + D;
+                    const float * vrow = krow + kv_dim;
+                    for (int32_t kvh = 0; kvh < KV; ++kvh) {
+                        float * kh = k_full_buf.data() + (size_t)kvh * T_kv * hd + kv_cur_off + (size_t)t * hd;
+                        float * vh = v_full_buf.data() + (size_t)kvh * T_kv * hd + kv_cur_off + (size_t)t * hd;
+                        std::memcpy(kh, krow + (size_t)kvh * hd, (size_t)hd * sizeof(float));
+                        std::memcpy(vh, vrow + (size_t)kvh * hd, (size_t)hd * sizeof(float));
                     }
                 }
                 if (out_k && out_v) {
-                    for (int32_t h = 0; h < H; ++h) {
-                        std::memcpy((*out_k)[l].data() + (size_t)h * T * hd,
-                                    k_full_buf.data() + (size_t)h * T_kv * hd + kv_cur_off,
+                    for (int32_t kvh = 0; kvh < KV; ++kvh) {
+                        std::memcpy((*out_k)[l].data() + (size_t)kvh * T * hd,
+                                    k_full_buf.data() + (size_t)kvh * T_kv * hd + kv_cur_off,
                                     (size_t)T * hd * sizeof(float));
-                        std::memcpy((*out_v)[l].data() + (size_t)h * T * hd,
-                                    v_full_buf.data() + (size_t)h * T_kv * hd + kv_cur_off,
+                        std::memcpy((*out_v)[l].data() + (size_t)kvh * T * hd,
+                                    v_full_buf.data() + (size_t)kvh * T_kv * hd + kv_cur_off,
                                     (size_t)T * hd * sizeof(float));
                     }
                 }
                 auto run_kq_kv = [&](int32_t h0, int32_t h1) {
                     for (int32_t h = h0; h < h1; ++h) {
+                        const int32_t kvh = h / kv_group;
                         const float * Qh = qkv_buf.data() + (size_t)h * hd;
-                        const float * kh = k_full_buf.data() + (size_t)h * T_kv * hd;
+                        const float * kh = k_full_buf.data() + (size_t)kvh * T_kv * hd;
                         float * Sh = scores_buf.data() + (size_t)h * T * T_kv;
-                        mitsume_cpu::cpu_sgemm_nt(T, T_kv, hd, attn_scale, Qh, 3 * D, kh, hd, 0.0f, Sh, T_kv);
+                        mitsume_cpu::cpu_sgemm_nt(T, T_kv, hd, attn_scale, Qh, qkv_stride, kh, hd, 0.0f, Sh, T_kv);
                     }
                 };
 #if !defined(__APPLE__)
@@ -688,11 +763,13 @@ struct DirectSme2CharLM {
 
             // PV -> attn_buf [T, D] (zero-copy direct head-strided write!)
             if (!has_kv) {
+                const int32_t v_off = D + KV * hd;
                 auto run_pv_h = [&](int32_t h0, int32_t h1) {
                     for (int32_t h = h0; h < h1; ++h) {
+                        const int32_t kvh = h / kv_group;
                         const float * Sh = scores_buf.data() + (size_t)h * T * T;
-                        const float * Vh = qkv_buf.data() + 2 * D + (size_t)h * hd;
-                        mitsume_cpu::cpu_sgemm_nn(T, hd, T, 1.0f, Sh, T, Vh, 3 * D, 0.0f, attn_buf.data() + (size_t)h * hd, D);
+                        const float * Vh = qkv_buf.data() + v_off + (size_t)kvh * hd;
+                        mitsume_cpu::cpu_sgemm_nn(T, hd, T, 1.0f, Sh, T, Vh, qkv_stride, 0.0f, attn_buf.data() + (size_t)h * hd, D);
                     }
                 };
 #if !defined(__APPLE__)
@@ -706,8 +783,9 @@ struct DirectSme2CharLM {
             } else {
                 auto run_pv_kv = [&](int32_t h0, int32_t h1) {
                     for (int32_t h = h0; h < h1; ++h) {
+                        const int32_t kvh = h / kv_group;
                         const float * Sh = scores_buf.data() + (size_t)h * T * T_kv;
-                        const float * Vh = v_full_buf.data() + (size_t)h * T_kv * hd;
+                        const float * Vh = v_full_buf.data() + (size_t)kvh * T_kv * hd;
                         mitsume_cpu::cpu_sgemm_nn(T, hd, T_kv, 1.0f, Sh, T_kv, Vh, hd, 0.0f, attn_buf.data() + (size_t)h * hd, D);
                     }
                 };
@@ -721,23 +799,51 @@ struct DirectSme2CharLM {
                 }
             }
 
-            // 4. Out-proj + fused residual add & LN2!
+            // 4. Out-proj + fused residual add & LN2 / RMSNorm2!
             blk.proj.matmul(attn_buf.data(), (size_t)T, tmp_d_buf.data(), lhs_scratch);
+            const float * ln2_b_ptr = blk.ln2_b.empty() ? nullptr : blk.ln2_b.data();
             parallel_for_chunks(T, 256, [&](int32_t t0, int32_t t1) {
-                for (int32_t t = t0; t < t1; ++t) {
-                    add_and_layernorm_row_f32(x_buf.data() + (size_t)t * D, tmp_d_buf.data() + (size_t)t * D,
-                                              D, blk.ln2_w.data(), blk.ln2_b.data(), norm_buf.data() + (size_t)t * D);
+                if (ln2_b_ptr) {
+                    for (int32_t t = t0; t < t1; ++t) {
+                        add_and_layernorm_row_f32(x_buf.data() + (size_t)t * D, tmp_d_buf.data() + (size_t)t * D,
+                                                  D, blk.ln2_w.data(), ln2_b_ptr, norm_buf.data() + (size_t)t * D);
+                    }
+                } else {
+                    for (int32_t t = t0; t < t1; ++t) {
+                        add_and_rmsnorm_row_f32(x_buf.data() + (size_t)t * D, tmp_d_buf.data() + (size_t)t * D,
+                                                D, blk.ln2_w.data(), norm_buf.data() + (size_t)t * D);
+                    }
                 }
             });
 
-            // 5. FFN fc1 + parallel SIMD GELU(erf) + fc2 + residual add
-            blk.fc1.matmul(norm_buf.data(), (size_t)T, hid_buf.data(), lhs_scratch);
-            if ((size_t)T * (size_t)F >= 32768) {
-                parallel_for_chunks(T, 16, [&](int32_t t0, int32_t t1) {
-                    fast_gelu_erf_f32(hid_buf.data() + (size_t)t0 * F, (size_t)(t1 - t0) * F);
-                });
+            // 5. FFN: SwiGLU (fused gate+up matmul -> silu(g)*u) or standard GELU(erf), then fc2 + residual add
+            if (is_swiglu) {
+                blk.fc1.matmul(norm_buf.data(), (size_t)T, hid2_buf.data(), lhs_scratch);
+                auto run_swiglu = [&](int32_t t0, int32_t t1) {
+                    for (int32_t t = t0; t < t1; ++t) {
+                        const float * g = hid2_buf.data() + (size_t)t * (2 * F);
+                        const float * u = g + F;
+                        float * out = hid_buf.data() + (size_t)t * F;
+                        for (int32_t j = 0; j < F; ++j) {
+                            float gv = g[j];
+                            out[j] = (gv / (1.0f + std::exp(-gv))) * u[j];
+                        }
+                    }
+                };
+                if ((size_t)T * (size_t)F >= 32768) {
+                    parallel_for_chunks(T, 16, run_swiglu);
+                } else {
+                    run_swiglu(0, T);
+                }
             } else {
-                fast_gelu_erf_f32(hid_buf.data(), (size_t)T * F);
+                blk.fc1.matmul(norm_buf.data(), (size_t)T, hid_buf.data(), lhs_scratch);
+                if ((size_t)T * (size_t)F >= 32768) {
+                    parallel_for_chunks(T, 16, [&](int32_t t0, int32_t t1) {
+                        fast_gelu_erf_f32(hid_buf.data() + (size_t)t0 * F, (size_t)(t1 - t0) * F);
+                    });
+                } else {
+                    fast_gelu_erf_f32(hid_buf.data(), (size_t)T * F);
+                }
             }
             if (use_sme2) {
                 blk.fc2.matmul(hid_buf.data(), (size_t)T, tmp_d_buf.data(), lhs_scratch);
@@ -762,7 +868,14 @@ struct DirectSme2CharLM {
         if (U == 0 || n_queries == 0) return;
         const size_t need = (size_t)U * out_vocab;
         if (logits_buf.size() < need) logits_buf.resize(need);
-        emb_head.matmul(u_states, (size_t)U, logits_buf.data(), lhs_scratch);
+        if (emb_dim != cfg.d_model) {
+            const size_t ul = (size_t)U * emb_dim;
+            if (u_low_buf.size() < ul) u_low_buf.resize(ul);
+            emb_proj_out.matmul(u_states, (size_t)U, u_low_buf.data(), lhs_scratch);
+            emb_head.matmul(u_low_buf.data(), (size_t)U, logits_buf.data(), lhs_scratch);
+        } else {
+            emb_head.matmul(u_states, (size_t)U, logits_buf.data(), lhs_scratch);
+        }
 
         std::vector<float> lse((size_t)U);
         row_logsumexp_f32(logits_buf.data(), U, out_vocab, out_vocab, lse.data());
@@ -829,14 +942,14 @@ struct DirectSme2CharLM {
                        &new_k, &new_v);
             for (int32_t l = 0; l < L; ++l) {
                 std::vector<float> cat_k, cat_v;
-                concat_kv_f32(prefix_k[l].data(), common, P_old, new_k[l].data(), delta, H, hd, cat_k);
-                concat_kv_f32(prefix_v[l].data(), common, P_old, new_v[l].data(), delta, H, hd, cat_v);
+                concat_kv_f32(prefix_k[l].data(), common, P_old, new_k[l].data(), delta, kv_heads, hd, cat_k);
+                concat_kv_f32(prefix_v[l].data(), common, P_old, new_v[l].data(), delta, kv_heads, hd, cat_v);
                 prefix_k[l] = std::move(cat_k);
                 prefix_v[l] = std::move(cat_v);
             }
             cached_prefix_ids.assign(prefix_ids, prefix_ids + P);
             prefix_last.resize(D);
-            layernorm_rows(x_buf.data() + (size_t)(delta - 1) * D, 1, D, norm_w.data(), norm_b.data(), prefix_last.data());
+            layernorm_rows(x_buf.data() + (size_t)(delta - 1) * D, 1, D, norm_w.data(), norm_b.empty() ? nullptr : norm_b.data(), prefix_last.data());
             cached_dag_len = 0;
             exact_dag_trie.clear();
             return 0;
@@ -851,7 +964,7 @@ struct DirectSme2CharLM {
 
         cached_prefix_ids.assign(prefix_ids, prefix_ids + P);
         prefix_last.resize(D);
-        layernorm_rows(x_buf.data() + (size_t)(P - 1) * D, 1, D, norm_w.data(), norm_b.data(), prefix_last.data());
+        layernorm_rows(x_buf.data() + (size_t)(P - 1) * D, 1, D, norm_w.data(), norm_b.empty() ? nullptr : norm_b.data(), prefix_last.data());
         cached_dag_len = 0;
         exact_dag_trie.clear();
         return 0;
@@ -904,7 +1017,7 @@ struct DirectSme2CharLM {
                        &new_k, &new_v);
             std::vector<float> new_dag_norm((size_t)M * D);
             std::memcpy(new_dag_norm.data(), dag_norm.data(), (size_t)R * D * sizeof(float));
-            layernorm_rows(x_buf.data(), tailM, D, norm_w.data(), norm_b.data(), new_dag_norm.data() + (size_t)R * D);
+            layernorm_rows(x_buf.data(), tailM, D, norm_w.data(), norm_b.empty() ? nullptr : norm_b.data(), new_dag_norm.data() + (size_t)R * D);
 
             if (U > 0) {
                 if (u_states_buf.size() < (size_t)U * D) u_states_buf.resize((size_t)U * D);
@@ -917,8 +1030,8 @@ struct DirectSme2CharLM {
             }
             for (int32_t l = 0; l < L; ++l) {
                 std::vector<float> cat_k, cat_v;
-                concat_kv_f32(dag_k[l].data(), R, cached_dag_len, new_k[l].data(), tailM, H, hd, cat_k);
-                concat_kv_f32(dag_v[l].data(), R, cached_dag_len, new_v[l].data(), tailM, H, hd, cat_v);
+                concat_kv_f32(dag_k[l].data(), R, cached_dag_len, new_k[l].data(), tailM, kv_heads, hd, cat_k);
+                concat_kv_f32(dag_v[l].data(), R, cached_dag_len, new_v[l].data(), tailM, kv_heads, hd, cat_v);
                 dag_k[l] = std::move(cat_k);
                 dag_v[l] = std::move(cat_v);
             }
@@ -933,7 +1046,7 @@ struct DirectSme2CharLM {
                        &prefix_k, P, &prefix_v, nullptr, 0, 0, nullptr,
                        &dag_k, &dag_v);
             dag_norm.resize((size_t)M * D);
-            layernorm_rows(x_buf.data(), M, D, norm_w.data(), norm_b.data(), dag_norm.data());
+            layernorm_rows(x_buf.data(), M, D, norm_w.data(), norm_b.empty() ? nullptr : norm_b.data(), dag_norm.data());
 
             if (U > 0) {
                 if (u_states_buf.size() < (size_t)U * D) u_states_buf.resize((size_t)U * D);
@@ -977,8 +1090,8 @@ struct DirectSme2CharLM {
 
             prefix_last.resize(D);
             dag_norm.resize((size_t)M * D);
-            layernorm_rows(x_buf.data() + (size_t)(P_delta - 1) * D, 1, D, norm_w.data(), norm_b.data(), prefix_last.data());
-            layernorm_rows(x_buf.data() + (size_t)P_delta * D, M, D, norm_w.data(), norm_b.data(), dag_norm.data());
+            layernorm_rows(x_buf.data() + (size_t)(P_delta - 1) * D, 1, D, norm_w.data(), norm_b.empty() ? nullptr : norm_b.data(), prefix_last.data());
+            layernorm_rows(x_buf.data() + (size_t)P_delta * D, M, D, norm_w.data(), norm_b.empty() ? nullptr : norm_b.data(), dag_norm.data());
 
             if (U > 0) {
                 if (u_states_buf.size() < (size_t)U * D) u_states_buf.resize((size_t)U * D);
@@ -995,14 +1108,14 @@ struct DirectSme2CharLM {
             dag_v.resize(L);
             for (int32_t l = 0; l < L; ++l) {
                 std::vector<float> new_pk, new_pv, cat_pk, cat_pv;
-                slice_kv_f32(full_k_scratch[l].data(), T_run, H, hd, 0, P_delta, new_pk);
-                slice_kv_f32(full_v_scratch[l].data(), T_run, H, hd, 0, P_delta, new_pv);
-                concat_kv_f32(prefix_k[l].data(), common, P_old, new_pk.data(), P_delta, H, hd, cat_pk);
-                concat_kv_f32(prefix_v[l].data(), common, P_old, new_pv.data(), P_delta, H, hd, cat_pv);
+                slice_kv_f32(full_k_scratch[l].data(), T_run, kv_heads, hd, 0, P_delta, new_pk);
+                slice_kv_f32(full_v_scratch[l].data(), T_run, kv_heads, hd, 0, P_delta, new_pv);
+                concat_kv_f32(prefix_k[l].data(), common, P_old, new_pk.data(), P_delta, kv_heads, hd, cat_pk);
+                concat_kv_f32(prefix_v[l].data(), common, P_old, new_pv.data(), P_delta, kv_heads, hd, cat_pv);
                 prefix_k[l] = std::move(cat_pk);
                 prefix_v[l] = std::move(cat_pv);
-                slice_kv_f32(full_k_scratch[l].data(), T_run, H, hd, P_delta, M, dag_k[l]);
-                slice_kv_f32(full_v_scratch[l].data(), T_run, H, hd, P_delta, M, dag_v[l]);
+                slice_kv_f32(full_k_scratch[l].data(), T_run, kv_heads, hd, P_delta, M, dag_k[l]);
+                slice_kv_f32(full_v_scratch[l].data(), T_run, kv_heads, hd, P_delta, M, dag_v[l]);
             }
             cached_dag_len = M;
             index_exact_dag_nodes(P, dag_toks, dag_pos, M, mask_f32, P, T);
@@ -1015,8 +1128,8 @@ struct DirectSme2CharLM {
 
         prefix_last.resize(D);
         dag_norm.resize((size_t)M * D);
-        layernorm_rows(x_buf.data() + (size_t)(P - 1) * D, 1, D, norm_w.data(), norm_b.data(), prefix_last.data());
-        layernorm_rows(x_buf.data() + (size_t)P * D, M, D, norm_w.data(), norm_b.data(), dag_norm.data());
+        layernorm_rows(x_buf.data() + (size_t)(P - 1) * D, 1, D, norm_w.data(), norm_b.empty() ? nullptr : norm_b.data(), prefix_last.data());
+        layernorm_rows(x_buf.data() + (size_t)P * D, M, D, norm_w.data(), norm_b.empty() ? nullptr : norm_b.data(), dag_norm.data());
 
         if (U > 0) {
             if (u_states_buf.size() < (size_t)U * D) u_states_buf.resize((size_t)U * D);
@@ -1034,10 +1147,10 @@ struct DirectSme2CharLM {
         dag_k.resize(L);
         dag_v.resize(L);
         for (int32_t l = 0; l < L; ++l) {
-            slice_kv_f32(full_k_scratch[l].data(), T, H, hd, 0, P, prefix_k[l]);
-            slice_kv_f32(full_v_scratch[l].data(), T, H, hd, 0, P, prefix_v[l]);
-            slice_kv_f32(full_k_scratch[l].data(), T, H, hd, P, M, dag_k[l]);
-            slice_kv_f32(full_v_scratch[l].data(), T, H, hd, P, M, dag_v[l]);
+            slice_kv_f32(full_k_scratch[l].data(), T, kv_heads, hd, 0, P, prefix_k[l]);
+            slice_kv_f32(full_v_scratch[l].data(), T, kv_heads, hd, 0, P, prefix_v[l]);
+            slice_kv_f32(full_k_scratch[l].data(), T, kv_heads, hd, P, M, dag_k[l]);
+            slice_kv_f32(full_v_scratch[l].data(), T, kv_heads, hd, P, M, dag_v[l]);
         }
         cached_dag_len = M;
         index_exact_dag_nodes(P, dag_toks, dag_pos, M, mask_f32, P, T);
@@ -1066,7 +1179,7 @@ struct DirectSme2CharLM {
         for (int32_t u = 0; u < U; ++u) {
             std::memcpy(u_states_buf.data() + (size_t)u * D, x_buf.data() + (size_t)unique_rows[u] * D, (size_t)D * sizeof(float));
         }
-        layernorm_rows(u_states_buf.data(), U, D, norm_w.data(), norm_b.data(), u_states_buf.data());
+        layernorm_rows(u_states_buf.data(), U, D, norm_w.data(), norm_b.empty() ? nullptr : norm_b.data(), u_states_buf.data());
 
         project_and_gather(u_states_buf.data(), U, local_rows, q_toks, n_queries, out_logprobs);
         return 0;
@@ -1184,13 +1297,13 @@ struct DirectSme2CharLM {
                 reused_k.resize(L);
                 reused_v.resize(L);
                 for (int32_t l = 0; l < L; ++l) {
-                    reused_k[l].resize((size_t)H * R_ex * hd);
-                    reused_v[l].resize((size_t)H * R_ex * hd);
-                    for (int32_t h = 0; h < H; ++h) {
-                        const float * dk_h = dag_k[l].data() + (size_t)h * cached_dag_len * hd;
-                        const float * dv_h = dag_v[l].data() + (size_t)h * cached_dag_len * hd;
-                        float * rk_h = reused_k[l].data() + (size_t)h * R_ex * hd;
-                        float * rv_h = reused_v[l].data() + (size_t)h * R_ex * hd;
+                    reused_k[l].resize((size_t)kv_heads * R_ex * hd);
+                    reused_v[l].resize((size_t)kv_heads * R_ex * hd);
+                    for (int32_t kvh = 0; kvh < kv_heads; ++kvh) {
+                        const float * dk_h = dag_k[l].data() + (size_t)kvh * cached_dag_len * hd;
+                        const float * dv_h = dag_v[l].data() + (size_t)kvh * cached_dag_len * hd;
+                        float * rk_h = reused_k[l].data() + (size_t)kvh * R_ex * hd;
+                        float * rv_h = reused_v[l].data() + (size_t)kvh * R_ex * hd;
                         for (int32_t ri = 0; ri < R_ex; ++ri) {
                             int32_t d_idx = reused_dag_ids[ri];
                             std::memcpy(rk_h + (size_t)ri * hd, dk_h + (size_t)d_idx * hd, (size_t)hd * sizeof(float));
@@ -1232,7 +1345,11 @@ struct DirectSme2CharLM {
                 if (trie_dag_idx[nid] >= 0) {
                     std::memcpy(dst, dag_norm.data() + (size_t)trie_dag_idx[nid] * D, (size_t)D * sizeof(float));
                 } else {
-                    layernorm_row_f32(x_buf.data() + (size_t)new_slot[nid] * D, D, norm_w.data(), norm_b.data(), dst);
+                    if (norm_b.empty()) {
+                        rmsnorm_row_f32(x_buf.data() + (size_t)new_slot[nid] * D, D, norm_w.data(), dst);
+                    } else {
+                        layernorm_row_f32(x_buf.data() + (size_t)new_slot[nid] * D, D, norm_w.data(), norm_b.data(), dst);
+                    }
                 }
             }
         }
@@ -1330,7 +1447,7 @@ struct DirectSme2CharLM {
         for (int32_t u = 0; u < U; ++u) {
             std::memcpy(u_states_buf.data() + (size_t)u * D, x_buf.data() + (size_t)unique_rows[u] * D, (size_t)D * sizeof(float));
         }
-        layernorm_rows(u_states_buf.data(), U, D, norm_w.data(), norm_b.data(), u_states_buf.data());
+        layernorm_rows(u_states_buf.data(), U, D, norm_w.data(), norm_b.empty() ? nullptr : norm_b.data(), u_states_buf.data());
 
         std::vector<float> lp(q_rows.size());
         project_and_gather(u_states_buf.data(), U, local_rows, q_toks.data(), q_rows.size(), lp.data());

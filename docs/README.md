@@ -27,5 +27,5 @@ Welcome to the **`mitsume-engine`** documentation. This guide covers building th
 All official `mitsume-v1` models (Apache-2.0) are published in the Hugging Face collection:
 
 - **[Mitsume v1 Collection](https://huggingface.co/collections/sizumita/mitsume-v1-6b1ca3bedfee51678d8102e6)**
-  - FP16 bundles: [`mitsume-v1-xsmall`](https://huggingface.co/sizumita/mitsume-v1-xsmall) (27.6M, 50.9 MB) · [`mitsume-v1-small`](https://huggingface.co/sizumita/mitsume-v1-small) (47.7M, 83.5 MB) · [`mitsume-v1-medium`](https://huggingface.co/sizumita/mitsume-v1-medium) (252.5M, 422.5 MB)
+  - FP16 bundles: [`mitsume-v1-nano`](https://huggingface.co/sizumita/mitsume-v1-nano) (9.96M, 18.9 MB) · [`mitsume-v1-xsmall`](https://huggingface.co/sizumita/mitsume-v1-xsmall) (27.6M, 50.9 MB) · [`mitsume-v1-small`](https://huggingface.co/sizumita/mitsume-v1-small) (47.7M, 83.5 MB) · [`mitsume-v1-medium`](https://huggingface.co/sizumita/mitsume-v1-medium) (252.5M, 422.5 MB)
   - Pre-quantized MLX bundles: [`mitsume-v1-xsmall-mlx`](https://huggingface.co/sizumita/mitsume-v1-xsmall-mlx) (INT8, 34.0 MB) · [`mitsume-v1-small-mlx`](https://huggingface.co/sizumita/mitsume-v1-small-mlx) (INT8, 55.4 MB) · [`mitsume-v1-medium-mlx`](https://huggingface.co/sizumita/mitsume-v1-medium-mlx) (INT4, 189.6 MB)

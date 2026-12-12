@@ -69,6 +69,7 @@ struct MgCharLMConfig {
     d_model: i32,
     layers: i32,
     heads: i32,
+    kv_heads: i32,
     ffn: i32,
     vocab_size: i32,
     output_vocab_size: i32,
@@ -78,6 +79,8 @@ struct MgCharLMConfig {
     quant_mode: i32,
     device_mode: i32,
     n_threads: i32,
+    layer_map_len: i32,
+    layer_map: [i32; 64],
 }
 
 extern "C" {
@@ -574,10 +577,21 @@ impl GgmlCharLM {
     ) -> Result<Self, String> {
         let rev_bos = cfg.rev_bos.unwrap_or(BOS as i32);
         let rev_max_context = cfg.rev_max_context.unwrap_or(cfg.max_context);
+        let kv_heads = cfg.kv_heads.unwrap_or(cfg.heads);
+        let mut layer_map = [0i32; 64];
+        let mut layer_map_len = 0i32;
+        if let Some(lm) = &cfg.layer_map {
+            let n = lm.len().min(64);
+            for i in 0..n {
+                layer_map[i] = lm[i];
+            }
+            layer_map_len = n as i32;
+        }
         let c_cfg = MgCharLMConfig {
             d_model: cfg.d_model,
             layers: cfg.layers,
             heads: cfg.heads,
+            kv_heads,
             ffn: cfg.ffn,
             vocab_size: cfg.vocab_size,
             output_vocab_size,
@@ -587,6 +601,8 @@ impl GgmlCharLM {
             quant_mode: quant as i32,
             device_mode: device as i32,
             n_threads,
+            layer_map_len,
+            layer_map,
         };
         let (_names, views) = collect_prefixed_views(st, prefix);
         let mut err = [0u8; 512];

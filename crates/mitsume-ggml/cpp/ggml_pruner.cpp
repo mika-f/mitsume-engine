@@ -112,6 +112,12 @@ struct MgPruner {
     std::vector<float> scratch_norm;
     std::vector<float> scratch_hid;
     std::vector<float> scratch_both;
+    // An engine runs one conversion at a time. Attention and FFN finish before the
+    // next layer, so their temporaries can share capacity across both passes.
+    std::vector<float> scratch_qkv, scratch_kv, scratch_ctx, scratch_scores;
+    std::vector<float> scratch_surf, scratch_bag, scratch_word, scratch_proj;
+    std::vector<float> scratch_reading, scratch_mem, scratch_x, scratch_bias;
+    std::vector<float> scratch_psum, scratch_stack, scratch_stack_mem, scratch_stack_norm;
     std::unordered_map<const ggml_tensor *, mitsume_cpu::PackedF32Mat> packed_w;
 
     ~MgPruner() {
@@ -123,7 +129,7 @@ struct MgPruner {
 namespace {
 
 ggml_tensor * run_mha_self(ggml_context * ctx, ggml_tensor * h, const PrunerAttnW & w,
-                           int32_t heads, ggml_tensor * bias_mask, bool gpu_f32) {
+                           int32_t heads, ggml_tensor * bias_mask, bool gpu_f32, bool metal) {
     const int64_t D = h->ne[0];
     const int64_t T = h->ne[1];
     const int64_t hd = D / heads;
@@ -132,8 +138,12 @@ ggml_tensor * run_mha_self(ggml_context * ctx, ggml_tensor * h, const PrunerAttn
     ggml_tensor * q = ggml_view_3d(ctx, qkv, hd, heads, T, hd * sizeof(float), nb1, 0);
     ggml_tensor * k = ggml_view_3d(ctx, qkv, hd, heads, T, hd * sizeof(float), nb1, (size_t)D * sizeof(float));
     ggml_tensor * v = ggml_view_3d(ctx, qkv, hd, heads, T, hd * sizeof(float), nb1, (size_t)(2 * D) * sizeof(float));
-    q = ggml_cont(ctx, ggml_permute(ctx, q, 0, 2, 1, 3)); // [hd, T, H]
-    k = ggml_cont(ctx, ggml_permute(ctx, k, 0, 2, 1, 3)); // [hd, T, H]
+    q = ggml_permute(ctx, q, 0, 2, 1, 3);
+    k = ggml_permute(ctx, k, 0, 2, 1, 3);
+    if (!metal || hd % 4 != 0) {
+        q = ggml_cont(ctx, q);
+        k = ggml_cont(ctx, k);
+    }
     v = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3)); // [T, hd, H]
     ggml_tensor * kq = ggml_mul_mat(ctx, k, q);           // [T_k, T_q, H]
     if (gpu_f32) ggml_prec_set_src(kq, GGML_PREC_F32, 1);
@@ -145,7 +155,7 @@ ggml_tensor * run_mha_self(ggml_context * ctx, ggml_tensor * h, const PrunerAttn
 }
 
 ggml_tensor * run_mha_cross(ggml_context * ctx, ggml_tensor * q_in, ggml_tensor * mem,
-                            const PrunerCrossAttnW & w, int32_t heads, bool gpu_f32) {
+                            const PrunerCrossAttnW & w, int32_t heads, bool gpu_f32, bool metal) {
     const int64_t D = q_in->ne[0];
     const int64_t K = q_in->ne[1];
     const int64_t T = mem->ne[1];
@@ -156,8 +166,12 @@ ggml_tensor * run_mha_cross(ggml_context * ctx, ggml_tensor * q_in, ggml_tensor 
     q = ggml_reshape_3d(ctx, q, hd, heads, K);
     ggml_tensor * k = ggml_view_3d(ctx, kv, hd, heads, T, hd * sizeof(float), nb1_kv, 0);
     ggml_tensor * v = ggml_view_3d(ctx, kv, hd, heads, T, hd * sizeof(float), nb1_kv, (size_t)D * sizeof(float));
-    q = ggml_cont(ctx, ggml_permute(ctx, q, 0, 2, 1, 3));  // [hd, K, H]
-    k = ggml_cont(ctx, ggml_permute(ctx, k, 0, 2, 1, 3));  // [hd, T, H]
+    q = ggml_permute(ctx, q, 0, 2, 1, 3);
+    k = ggml_permute(ctx, k, 0, 2, 1, 3);
+    if (!metal || hd % 4 != 0) {
+        q = ggml_cont(ctx, q);
+        k = ggml_cont(ctx, k);
+    }
     v = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3));  // [T, hd, H]
     ggml_tensor * kq = ggml_mul_mat(ctx, k, q);            // [T, K, H]
     if (gpu_f32) ggml_prec_set_src(kq, GGML_PREC_F32, 1);
@@ -172,28 +186,28 @@ ggml_tensor * run_ffn(ggml_context * ctx, ggml_tensor * h, const PrunerLinW & fc
     return linear(ctx, ggml_gelu_erf(ctx, linear(ctx, h, fc1.w, fc1.b, gpu_f32)), fc2.w, fc2.b, gpu_f32);
 }
 
-ggml_tensor * run_encoder_layer(ggml_context * ctx, ggml_tensor * x, const PrunerEncLayerW & layer, int32_t heads, bool gpu_f32) {
+ggml_tensor * run_encoder_layer(ggml_context * ctx, ggml_tensor * x, const PrunerEncLayerW & layer, int32_t heads, bool gpu_f32, bool metal) {
     ggml_tensor * h1 = layer_norm(ctx, x, layer.norm1.w, layer.norm1.b);
-    x = ggml_add(ctx, x, run_mha_self(ctx, h1, layer.attn, heads, nullptr, gpu_f32));
+    x = ggml_add(ctx, x, run_mha_self(ctx, h1, layer.attn, heads, nullptr, gpu_f32, metal));
     ggml_tensor * h2 = layer_norm(ctx, x, layer.norm2.w, layer.norm2.b);
     return ggml_add(ctx, x, run_ffn(ctx, h2, layer.fc1, layer.fc2, gpu_f32));
 }
 
 /// Computes span + edge_feat [E, D] on CPU from reading_proj [N, 3*D] + bias [D] + edge_feat [E, D]
 /// using O(1) prefix-sum span means, parallelized across edges (and optional fused LayerNorm when ln_w/ln_b != nullptr).
-void compute_span_plus_feat_cpu(const float * reading_proj, int32_t n_reading,
+void compute_span_plus_feat_cpu(std::vector<float> & psum, const float * reading_proj, int32_t n_reading,
                                 const float * bias, const int32_t * starts, const int32_t * ends,
                                 const float * edge_feat, int32_t n_edges, int32_t D, float * out,
                                 const float * ln_w = nullptr, const float * ln_b = nullptr) {
     // Prefix sums of part-2 (span-mean) vectors: psum[(N+1) * D] -> O(1) span sum for any [lo, hi).
-    std::vector<float> psum((size_t)(n_reading + 1) * D, 0.0f);
+    psum.resize((size_t)(n_reading + 1) * D);
+    std::fill_n(psum.data(), D, 0.0f);
     for (int32_t i = 0; i < n_reading; ++i) {
         const float * prev = psum.data() + (size_t)i * D;
         const float * pm = reading_proj + (size_t)i * 3 * D + 2 * D;
         float * cur = psum.data() + (size_t)(i + 1) * D;
         for (int32_t c = 0; c < D; ++c) cur[c] = prev[c] + pm[c];
     }
-    const float inv_d = 1.0f / (float)D;
     const int32_t max_r = std::max(0, n_reading - 1);
     const float * psum_ptr = psum.data();
     parallel_for_chunks(n_edges, 64, [&](int32_t e0, int32_t e1) {
@@ -219,41 +233,71 @@ void compute_span_plus_feat_cpu(const float * reading_proj, int32_t n_reading,
     });
 }
 
-void run_scores_head(MgPruner * p, const float * q_in, int32_t E, const PrunerScoresW & sw,
-                     float * out_phi, float * out_left, float * out_right) {
-    const int32_t D = p->cfg.d_model;
-    const int32_t R = p->cfg.rank;
-    const bool gpu_f32 = !p->runner.is_cpu;
-    ggml_init_params gp{ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true};
-    ggml_context * ctx = ggml_init(gp);
-    ggml_tensor * q = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, E);
-    ggml_tensor * u = run_ffn(ctx, layer_norm(ctx, q, sw.unary_norm.w, sw.unary_norm.b), sw.unary_fc1, sw.unary_fc2, gpu_f32); // [1, E]
-    ggml_tensor * f = linear(ctx, layer_norm(ctx, q, sw.out_norm.w, sw.out_norm.b), sw.factor_w, sw.factor_b, gpu_f32); // [2*R, E]
-    ggml_set_output(u);
-    ggml_set_output(f);
-    ggml_cgraph * gf = ggml_new_graph(ctx);
-    ggml_build_forward_expand(gf, u);
-    ggml_build_forward_expand(gf, f);
-    p->runner.alloc_graph(gf);
-    ggml_backend_tensor_set(q, q_in, 0, (size_t)E * D * sizeof(float));
-    p->runner.compute_graph(gf);
-    if (p->runner.is_cpu) {
-        std::memcpy(out_phi, u->data, (size_t)E * sizeof(float));
-        const float * both = (const float *)f->data;
-        for (int32_t e = 0; e < E; ++e) {
-            std::memcpy(out_left + (size_t)e * R, both + (size_t)e * 2 * R, (size_t)R * sizeof(float));
-            std::memcpy(out_right + (size_t)e * R, both + (size_t)e * 2 * R + R, (size_t)R * sizeof(float));
-        }
-    } else {
-        ggml_backend_tensor_get(u, out_phi, 0, (size_t)E * sizeof(float));
-        std::vector<float> both((size_t)E * 2 * R);
-        ggml_backend_tensor_get(f, both.data(), 0, both.size() * sizeof(float));
-        for (int32_t e = 0; e < E; ++e) {
-            std::memcpy(out_left + (size_t)e * R, both.data() + (size_t)e * 2 * R, (size_t)R * sizeof(float));
-            std::memcpy(out_right + (size_t)e * R, both.data() + (size_t)e * 2 * R + R, (size_t)R * sizeof(float));
+void stack_bias(const PrunerStackLayerW & layer, int32_t heads, int32_t K,
+                const uint8_t * relations, const float * log_m, float * bias) {
+    for (int32_t h = 0; h < heads; ++h) {
+        const float ms = layer.marg_scale[h];
+        const float * re = layer.rel_emb.data() + (size_t)h * 6;
+#if defined(__APPLE__) && defined(__aarch64__)
+        // A relation is a byte in 0..5. Look up four float bit patterns
+        // together, then override masked pairs (5) with negative infinity.
+        const uint8x16x2_t table = {vreinterpretq_u8_f32(vld1q_f32(re)),
+                                    vreinterpretq_u8_f32(vdupq_n_f32(re[4]))};
+        const uint8x16_t offsets = vreinterpretq_u8_u32(vdupq_n_u32(0x03020100u));
+#endif
+        for (int32_t i = 0; i < K; ++i) {
+            const uint8_t * rel = relations + (size_t)i * K;
+            float * row = bias + ((size_t)h * K + i) * K;
+            int32_t j = 0;
+#if defined(__APPLE__) && defined(__aarch64__)
+            for (; j + 4 <= K; j += 4) {
+                uint32_t ids;
+                std::memcpy(&ids, rel + j, sizeof(ids));
+                const auto idx = vmovl_u16(vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(ids)))));
+                const auto lanes = vreinterpretq_u8_u32(vmulq_n_u32(idx, 0x04040404));
+                const auto b = vreinterpretq_f32_u8(vqtbl2q_u8(table, vaddq_u8(lanes, offsets)));
+                const auto v = vfmaq_n_f32(b, vld1q_f32(log_m + j), ms);
+                vst1q_f32(row + j, vbslq_f32(vceqq_u32(idx, vdupq_n_u32(5)), vdupq_n_f32(-INFINITY), v));
+            }
+#endif
+            for (; j < K; ++j) {
+                row[j] = rel[j] == 5 ? -INFINITY : re[rel[j]] + ms * log_m[j];
+            }
         }
     }
-    ggml_free(ctx);
+}
+
+struct ScoreHead {
+    ggml_tensor * unary;
+    ggml_tensor * factors;
+};
+
+ScoreHead build_score_head(ggml_context * ctx, ggml_tensor * q, const PrunerScoresW & sw) {
+    auto * u = run_ffn(ctx, layer_norm(ctx, q, sw.unary_norm.w, sw.unary_norm.b), sw.unary_fc1, sw.unary_fc2, true);
+    auto * f = linear(ctx, layer_norm(ctx, q, sw.out_norm.w, sw.out_norm.b), sw.factor_w, sw.factor_b, true);
+    ggml_set_output(u);
+    ggml_set_output(f);
+    return {u, f};
+}
+
+ggml_cgraph * score_graph(ggml_context * ctx, const ScoreHead & head) {
+    auto * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, head.unary);
+    ggml_build_forward_expand(gf, head.factors);
+    return gf;
+}
+
+void read_score_head(MgPruner * p, const ScoreHead & head, int32_t E,
+                     float * out_phi, float * out_left, float * out_right) {
+    const int32_t R = p->cfg.rank;
+    ggml_backend_tensor_get(head.unary, out_phi, 0, (size_t)E * sizeof(float));
+    auto & both = p->scratch_both;
+    both.resize((size_t)E * 2 * R);
+    ggml_backend_tensor_get(head.factors, both.data(), 0, both.size() * sizeof(float));
+    for (int32_t e = 0; e < E; ++e) {
+        std::memcpy(out_left + (size_t)e * R, both.data() + (size_t)e * 2 * R, (size_t)R * sizeof(float));
+        std::memcpy(out_right + (size_t)e * R, both.data() + (size_t)e * 2 * R + R, (size_t)R * sizeof(float));
+    }
 }
 
 inline void direct_layernorm(const float * x, int32_t rows, int32_t D, const PrunerLNW & ln, float * out) {
@@ -312,7 +356,20 @@ inline void direct_softmax_rows(float * scores, int32_t rows, int32_t cols) {
             continue;
         }
         float sum = 0.0f;
-        for (int32_t c = 0; c < cols; ++c) {
+        int32_t c = 0;
+#if defined(__APPLE__) && defined(__aarch64__)
+        // The NEON function uses the same polynomial and FMA order as scalar
+        // Apple Clang. Keep the scalar reduction order, including the tail.
+        for (; c + 4 <= cols; c += 4) {
+            const auto v = fast_expf_neg_neon(vsubq_f32(vld1q_f32(row + c), vdupq_n_f32(m)));
+            vst1q_f32(row + c, v);
+            sum += vgetq_lane_f32(v, 0);
+            sum += vgetq_lane_f32(v, 1);
+            sum += vgetq_lane_f32(v, 2);
+            sum += vgetq_lane_f32(v, 3);
+        }
+#endif
+        for (; c < cols; ++c) {
             float v = fast_expf_neg(row[c] - m);
             row[c] = v;
             sum += v;
@@ -369,22 +426,24 @@ inline void direct_ffn_buf(const MgPruner * p, const float * x, int32_t M, int32
     direct_linear(p, hid.data(), M, F, fc2.w, fc2.b, out, beta);
 }
 
-inline void direct_ffn(const MgPruner * p, const float * x, int32_t M, int32_t D,
+inline void direct_ffn(MgPruner * p, const float * x, int32_t M, int32_t D,
                        const PrunerLinW & fc1, const PrunerLinW & fc2,
                        float * out, float beta = 0.0f) {
-    std::vector<float> hid;
-    direct_ffn_buf(p, x, M, D, fc1, fc2, out, hid, beta);
+    direct_ffn_buf(p, x, M, D, fc1, fc2, out, p->scratch_hid, beta);
 }
 
-inline void direct_mha_self(const MgPruner * p, const float * x, int32_t T, int32_t D, const PrunerAttnW & w,
+inline void direct_mha_self(MgPruner * p, const float * x, int32_t T, int32_t D, const PrunerAttnW & w,
                             int32_t heads, const float * bias_mask, float * out, float beta = 0.0f) {
     const int32_t hd = D / heads;
     const float scale = 1.0f / std::sqrt((float)hd);
-    std::vector<float> qkv((size_t)T * 3 * D);
+    auto & qkv = p->scratch_qkv;
+    qkv.resize((size_t)T * 3 * D);
     direct_linear(p, x, T, D, w.in_w, w.in_b, qkv.data(), 0.0f);
 
-    std::vector<float> ctx((size_t)T * D);
-    std::vector<float> scores((size_t)heads * T * T);
+    auto & ctx = p->scratch_ctx;
+    ctx.resize((size_t)T * D);
+    auto & scores = p->scratch_scores;
+    scores.resize((size_t)heads * T * T);
     auto run_h = [&](int32_t h0, int32_t h1) {
         for (int32_t h = h0; h < h1; ++h) {
             const float * Qh = qkv.data() + (size_t)h * hd;
@@ -411,17 +470,21 @@ inline void direct_mha_self(const MgPruner * p, const float * x, int32_t T, int3
     direct_linear(p, ctx.data(), T, D, w.out_w, w.out_b, out, beta);
 }
 
-inline void direct_mha_cross(const MgPruner * p, const float * q_in, int32_t K, const float * mem, int32_t T, int32_t D,
+inline void direct_mha_cross(MgPruner * p, const float * q_in, int32_t K, const float * mem, int32_t T, int32_t D,
                              const PrunerCrossAttnW & w, int32_t heads, float * out, float beta = 0.0f) {
     const int32_t hd = D / heads;
     const float scale = 1.0f / std::sqrt((float)hd);
-    std::vector<float> Q((size_t)K * D);
-    std::vector<float> KV((size_t)T * 2 * D);
+    auto & Q = p->scratch_qkv;
+    Q.resize((size_t)K * D);
+    auto & KV = p->scratch_kv;
+    KV.resize((size_t)T * 2 * D);
     direct_linear(p, q_in, K, D, w.q_w, w.q_b, Q.data(), 0.0f);
     direct_linear(p, mem, T, D, w.kv_w, w.kv_b, KV.data(), 0.0f);
 
-    std::vector<float> ctx((size_t)K * D);
-    std::vector<float> scores((size_t)heads * K * T);
+    auto & ctx = p->scratch_ctx;
+    ctx.resize((size_t)K * D);
+    auto & scores = p->scratch_scores;
+    scores.resize((size_t)heads * K * T);
     auto run_h = [&](int32_t h0, int32_t h1) {
         for (int32_t h = h0; h < h1; ++h) {
             const float * Qh = Q.data() + (size_t)h * hd;
@@ -444,9 +507,10 @@ inline void direct_mha_cross(const MgPruner * p, const float * q_in, int32_t K, 
     direct_linear(p, ctx.data(), K, D, w.out_w, w.out_b, out, beta);
 }
 
-inline void direct_enc_layer(const MgPruner * p, std::vector<float> & x, int32_t T, int32_t D,
+inline void direct_enc_layer(MgPruner * p, std::vector<float> & x, int32_t T, int32_t D,
                              const PrunerEncLayerW & layer, int32_t heads) {
-    std::vector<float> norm((size_t)T * D);
+    auto & norm = p->scratch_norm;
+    norm.resize((size_t)T * D);
     direct_layernorm(x.data(), T, D, layer.norm1, norm.data());
     direct_mha_self(p, norm.data(), T, D, layer.attn, heads, nullptr, x.data(), 1.0f);
     direct_layernorm(x.data(), T, D, layer.norm2, norm.data());
@@ -827,7 +891,8 @@ int32_t mg_pruner_lower(
     }
 
     // 1. CPU embedding assembly: token_emb [T, D] + unique surface bags [U, D] + word_hash [U, W]
-    std::vector<float> tok_emb((size_t)T * D);
+    auto & tok_emb = p->lower_x;
+    tok_emb.resize((size_t)T * D);
     for (int32_t t = 0; t < T; ++t) {
         int32_t cid = std::min((int32_t)tokens[t], p->char_vocab - 1);
         int32_t sid = (int32_t)segments[t];
@@ -839,8 +904,9 @@ int32_t mg_pruner_lower(
         for (int32_t c = 0; c < D; ++c) dst[c] = ce[c] + se[c] + pe[c];
     }
 
-    std::vector<float> surf_bag((size_t)U * D, 0.0f);
-    std::vector<float> word_sum;
+    auto & surf_bag = p->scratch_bag;
+    surf_bag.assign((size_t)U * D, 0.0f);
+    auto & word_sum = p->scratch_word;
     if (p->has_word_emb) word_sum.assign((size_t)U * p->word_dim, 0.0f);
     for (int32_t u = 0; u < U; ++u) {
         const uint32_t * srow = unique_surfaces + (size_t)u * surf_width;
@@ -874,11 +940,11 @@ int32_t mg_pruner_lower(
     // 2. Run lower encoder layers + surface projection (+ fused inter_span_proj when self-conditioned).
     const bool want_inter = (p->cfg.self_cond && p->cfg.inter_layer > 0 && out_phi && out_left && out_right);
     const int32_t n_lower = (p->cfg.self_cond && p->cfg.inter_layer > 0) ? p->cfg.inter_layer : 0;
-    std::vector<float> surf_out((size_t)U * D);
-    std::vector<float> rproj_host;
+    auto & surf_out = p->scratch_surf;
+    surf_out.resize((size_t)U * D);
+    auto & rproj_host = p->scratch_proj;
 
     if (p->direct_cpu) {
-        p->lower_x = std::move(tok_emb);
         for (int32_t i = 0; i < n_lower; ++i) {
             direct_enc_layer(p, p->lower_x, T, D, p->enc_layers[i], p->cfg.heads);
         }
@@ -887,7 +953,8 @@ int32_t mg_pruner_lower(
             direct_linear(p, word_sum.data(), U, p->word_dim, p->word_proj_w, nullptr, surf_out.data(), 1.0f);
         }
         if (want_inter) {
-            std::vector<float> reading((size_t)N * D);
+            auto & reading = p->scratch_reading;
+            reading.resize((size_t)N * D);
             for (int32_t r = 0; r < N; ++r) {
                 uint32_t pos = reading_positions[r];
                 std::memcpy(reading.data() + (size_t)r * D, p->lower_x.data() + (size_t)pos * D, (size_t)D * sizeof(float));
@@ -903,7 +970,7 @@ int32_t mg_pruner_lower(
         ggml_tensor * t_x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, T);
         ggml_tensor * x = t_x;
         for (int32_t i = 0; i < n_lower; ++i) {
-            x = run_encoder_layer(ctx, x, p->enc_layers[i], p->cfg.heads, gpu_f32);
+            x = run_encoder_layer(ctx, x, p->enc_layers[i], p->cfg.heads, gpu_f32, p->runner.is_metal);
         }
         ggml_tensor * t_bag = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, U);
         ggml_tensor * surf = linear(ctx, t_bag, p->surf_proj.w, p->surf_proj.b, gpu_f32);
@@ -991,7 +1058,7 @@ int32_t mg_pruner_lower(
         if (p->direct_cpu) {
             const size_t ed = (size_t)E * D;
             if (p->scratch_q.size() < ed) p->scratch_q.resize(ed);
-            compute_span_plus_feat_cpu(rproj_host.data(), N, p->inter_span_proj_b_host.data(),
+            compute_span_plus_feat_cpu(p->scratch_psum, rproj_host.data(), N, p->inter_span_proj_b_host.data(),
                                        p->last_edge_starts.data(), p->last_edge_ends.data(),
                                        p->lower_edge_feat.data(), E, D, p->scratch_q.data(),
                                        (const float *)p->inter_edge_norm.w->data,
@@ -999,44 +1066,23 @@ int32_t mg_pruner_lower(
             direct_scores_head(p, p->scratch_q.data(), E, D, p->cfg.rank, p->inter_scores, out_phi, out_left, out_right);
         } else
         {
-            std::vector<float> summed((size_t)E * D);
-            compute_span_plus_feat_cpu(rproj_host.data(), N, p->inter_span_proj_b_host.data(),
+            auto & summed = p->scratch_q;
+            summed.resize((size_t)E * D);
+            compute_span_plus_feat_cpu(p->scratch_psum, rproj_host.data(), N, p->inter_span_proj_b_host.data(),
                                        p->last_edge_starts.data(), p->last_edge_ends.data(),
                                        p->lower_edge_feat.data(), E, D, summed.data());
 
             // Fused inter_edge_norm + inter_scores in ONE graph (1 sync instead of 2)
-            const int32_t R = p->cfg.rank;
-            const auto & sw = p->inter_scores;
             ggml_init_params sgp{ggml_tensor_overhead() * 96 + ggml_graph_overhead(), nullptr, true};
             ggml_context * sctx = ggml_init(sgp);
             ggml_tensor * t_sum = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, D, E);
             ggml_tensor * q = layer_norm(sctx, t_sum, p->inter_edge_norm.w, p->inter_edge_norm.b);
-            ggml_tensor * u = run_ffn(sctx, layer_norm(sctx, q, sw.unary_norm.w, sw.unary_norm.b), sw.unary_fc1, sw.unary_fc2, gpu_f32);
-            ggml_tensor * f = linear(sctx, layer_norm(sctx, q, sw.out_norm.w, sw.out_norm.b), sw.factor_w, sw.factor_b, gpu_f32);
-            ggml_set_output(u);
-            ggml_set_output(f);
-            ggml_cgraph * sgf = ggml_new_graph(sctx);
-            ggml_build_forward_expand(sgf, u);
-            ggml_build_forward_expand(sgf, f);
+            auto head = build_score_head(sctx, q, p->inter_scores);
+            auto * sgf = score_graph(sctx, head);
             p->runner.alloc_graph(sgf);
             ggml_backend_tensor_set(t_sum, summed.data(), 0, summed.size() * sizeof(float));
             p->runner.compute_graph(sgf);
-            if (p->runner.is_cpu) {
-                std::memcpy(out_phi, u->data, (size_t)E * sizeof(float));
-                const float * both = (const float *)f->data;
-                for (int32_t e = 0; e < E; ++e) {
-                    std::memcpy(out_left + (size_t)e * R, both + (size_t)e * 2 * R, (size_t)R * sizeof(float));
-                    std::memcpy(out_right + (size_t)e * R, both + (size_t)e * 2 * R + R, (size_t)R * sizeof(float));
-                }
-            } else {
-                ggml_backend_tensor_get(u, out_phi, 0, (size_t)E * sizeof(float));
-                std::vector<float> both((size_t)E * 2 * R);
-                ggml_backend_tensor_get(f, both.data(), 0, both.size() * sizeof(float));
-                for (int32_t e = 0; e < E; ++e) {
-                    std::memcpy(out_left + (size_t)e * R, both.data() + (size_t)e * 2 * R, (size_t)R * sizeof(float));
-                    std::memcpy(out_right + (size_t)e * R, both.data() + (size_t)e * 2 * R + R, (size_t)R * sizeof(float));
-                }
-            }
+            read_score_head(p, head, E, out_phi, out_left, out_right);
             ggml_free(sctx);
         }
     }
@@ -1063,7 +1109,8 @@ int32_t mg_pruner_upper(
     //    Linearity identity: sum_e cov[pos, e] * (W_cond @ ef[e] + b_cond)
     //                      = W_cond @ (sum_e cov[pos, e] * ef[e]) + (sum_e cov[pos, e]) * b_cond!
     //    This replaces an [E=1220, D] x [D, D] GEMM with an [N=15, D] x [D, D] GEMM (~80x less compute, 100% exact!).
-    std::vector<float> x_in = p->lower_x;
+    auto & x_in = p->scratch_x;
+    x_in = p->lower_x;
     if (coverage && !p->cond_proj_w_host.empty()) {
         std::vector<float> agg_ef((size_t)N * D, 0.0f);
         std::vector<float> cov_sum((size_t)N, 0.0f);
@@ -1097,15 +1144,18 @@ int32_t mg_pruner_upper(
 
     // 2. Run upper encoder layers -> enc_norm -> span_proj(reading)
     const int32_t start_layer = (p->cfg.self_cond && p->cfg.inter_layer > 0) ? p->cfg.inter_layer : 0;
-    std::vector<float> mem_host((size_t)T * D);
-    std::vector<float> rproj_host((size_t)N * 3 * D);
+    auto & mem_host = p->scratch_mem;
+    mem_host.resize((size_t)T * D);
+    auto & rproj_host = p->scratch_proj;
+    rproj_host.resize((size_t)N * 3 * D);
 
     if (p->direct_cpu) {
         for (int32_t i = start_layer; i < p->cfg.layers; ++i) {
             direct_enc_layer(p, x_in, T, D, p->enc_layers[i], p->cfg.heads);
         }
         direct_layernorm(x_in.data(), T, D, p->enc_norm, mem_host.data());
-        std::vector<float> reading((size_t)N * D);
+        auto & reading = p->scratch_reading;
+        reading.resize((size_t)N * D);
         for (int32_t r = 0; r < N; ++r) {
             uint32_t pos = p->last_reading_pos[r];
             std::memcpy(reading.data() + (size_t)r * D, mem_host.data() + (size_t)pos * D, (size_t)D * sizeof(float));
@@ -1116,7 +1166,7 @@ int32_t mg_pruner_upper(
         const size_t ed = (size_t)E * D;
         if (p->scratch_q.size() < ed) p->scratch_q.resize(ed);
         float * q0 = p->scratch_q.data();
-        compute_span_plus_feat_cpu(rproj_host.data(), N, p->span_proj_b_host.data(),
+        compute_span_plus_feat_cpu(p->scratch_psum, rproj_host.data(), N, p->span_proj_b_host.data(),
                                    p->last_edge_starts.data(), p->last_edge_ends.data(),
                                    p->lower_edge_feat.data(), E, D, q0,
                                    p->edge_norm_w_host.data(), p->edge_norm_b_host.data());
@@ -1124,31 +1174,23 @@ int32_t mg_pruner_upper(
         // 4. Edge stack (direct CPU GEMM, zero ggml graph overhead)
         if (p->cfg.has_edge_stack && stack_indices && stack_rel && stack_log_m && stack_k > 0 && E > 0) {
             const int32_t K = (int32_t)stack_k;
-            std::vector<float> cur((size_t)K * D);
+            auto & cur = p->scratch_stack;
+            cur.resize((size_t)K * D);
             for (int32_t i = 0; i < K; ++i) {
                 std::memcpy(cur.data() + (size_t)i * D, q0 + (size_t)stack_indices[i] * D, (size_t)D * sizeof(float));
             }
-            std::vector<float> mem_n((size_t)T * D);
+            auto & mem_n = p->scratch_stack_mem;
+            mem_n.resize((size_t)T * D);
             direct_layernorm(mem_host.data(), T, D, p->stack_mem_norm, mem_n.data());
 
             const int32_t H = p->cfg.stack_heads;
-            std::vector<float> bias((size_t)H * K * K);
-            std::vector<float> tmp_norm((size_t)K * D);
+            auto & bias = p->scratch_bias;
+            bias.resize((size_t)H * K * K);
+            auto & tmp_norm = p->scratch_stack_norm;
+            tmp_norm.resize((size_t)K * D);
             for (int32_t l = 0; l < p->cfg.stack_layers; ++l) {
                 const auto & sl = p->stack_layers[l];
-                for (int32_t h = 0; h < H; ++h) {
-                    const float ms = sl.marg_scale[h];
-                    const float * re = sl.rel_emb.data() + (size_t)h * 6;
-                    float * bh = bias.data() + (size_t)h * K * K;
-                    for (int32_t i = 0; i < K; ++i) {
-                        const uint8_t * rrow = stack_rel + (size_t)i * K;
-                        float * row = bh + (size_t)i * K;
-                        for (int32_t j = 0; j < K; ++j) {
-                            uint8_t rel = rrow[j];
-                            row[j] = (rel == 5) ? -INFINITY : (re[rel] + ms * stack_log_m[j]);
-                        }
-                    }
-                }
+                stack_bias(sl, H, K, stack_rel, stack_log_m, bias.data());
                 direct_layernorm(cur.data(), K, D, sl.norm1, tmp_norm.data());
                 direct_mha_self(p, tmp_norm.data(), K, D, sl.self_attn, H, bias.data(), cur.data(), 1.0f);
                 direct_layernorm(cur.data(), K, D, sl.norm2, tmp_norm.data());
@@ -1171,7 +1213,7 @@ int32_t mg_pruner_upper(
     ggml_tensor * t_x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, T);
     ggml_tensor * x = t_x;
     for (int32_t i = start_layer; i < p->cfg.layers; ++i) {
-        x = run_encoder_layer(ctx, x, p->enc_layers[i], p->cfg.heads, gpu_f32);
+        x = run_encoder_layer(ctx, x, p->enc_layers[i], p->cfg.heads, gpu_f32, p->runner.is_metal);
     }
     ggml_tensor * mem = layer_norm(ctx, x, p->enc_norm.w, p->enc_norm.b);
     ggml_tensor * t_ridx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, N);
@@ -1194,8 +1236,9 @@ int32_t mg_pruner_upper(
     ggml_free(ctx);
 
     // 3. Edge query q0 = edge_norm(span + edge_feat) for ALL E edges (lossless)
-    std::vector<float> q0((size_t)E * D);
-    compute_span_plus_feat_cpu(rproj_host.data(), N, p->span_proj_b_host.data(),
+    auto & q0 = p->scratch_q;
+    q0.resize((size_t)E * D);
+    compute_span_plus_feat_cpu(p->scratch_psum, rproj_host.data(), N, p->span_proj_b_host.data(),
                                p->last_edge_starts.data(), p->last_edge_ends.data(),
                                p->lower_edge_feat.data(), E, D, q0.data(),
                                p->edge_norm_w_host.data(), p->edge_norm_b_host.data());
@@ -1203,35 +1246,29 @@ int32_t mg_pruner_upper(
     // 4. Edge stack (using precomputed Rust EdgeStackPlan: indices [K], rel [K*K], log_m [K])
     if (p->cfg.has_edge_stack && stack_indices && stack_rel && stack_log_m && stack_k > 0 && E > 0) {
         const int32_t K = (int32_t)stack_k;
-        std::vector<float> q_sel((size_t)K * D);
-        for (int32_t i = 0; i < K; ++i) {
-            std::memcpy(q_sel.data() + (size_t)i * D, q0.data() + (size_t)stack_indices[i] * D, (size_t)D * sizeof(float));
-        }
-
-        const int32_t H = p->cfg.stack_heads;
-        std::vector<std::vector<float>> layer_biases(p->cfg.stack_layers);
-        for (int32_t l = 0; l < p->cfg.stack_layers; ++l) {
-            const auto & sl = p->stack_layers[l];
-            auto & b = layer_biases[l];
-            b.resize((size_t)H * K * K);
-            for (int32_t h = 0; h < H; ++h) {
-                const float ms = sl.marg_scale[h];
-                const float * re = sl.rel_emb.data() + (size_t)h * 6;
-                float * bh = b.data() + (size_t)h * K * K;
-                for (int32_t i = 0; i < K; ++i) {
-                    const uint8_t * rrow = stack_rel + (size_t)i * K;
-                    float * row = bh + (size_t)i * K;
-                    for (int32_t j = 0; j < K; ++j) {
-                        uint8_t rel = rrow[j];
-                        row[j] = (rel == 5) ? -INFINITY : (re[rel] + ms * stack_log_m[j]);
-                    }
-                }
+        auto & q_sel = p->scratch_stack;
+        if (!p->runner.is_metal) {
+            q_sel.resize((size_t)K * D);
+            for (int32_t i = 0; i < K; ++i) {
+                std::memcpy(q_sel.data() + (size_t)i * D, q0.data() + (size_t)stack_indices[i] * D, (size_t)D * sizeof(float));
             }
         }
 
-        ggml_init_params stp{ggml_tensor_overhead() * 256 + ggml_graph_overhead(), nullptr, true};
+        const int32_t H = p->cfg.stack_heads;
+        const size_t bias_size = (size_t)H * K * K;
+        auto & layer_biases = p->scratch_bias;
+        layer_biases.resize(p->cfg.stack_layers * bias_size);
+        for (int32_t l = 0; l < p->cfg.stack_layers; ++l) {
+            stack_bias(p->stack_layers[l], H, K, stack_rel, stack_log_m, layer_biases.data() + l * bias_size);
+        }
+
+        ggml_init_params stp{ggml_tensor_overhead() * (96 * p->cfg.stack_layers + 96) + ggml_graph_overhead(), nullptr, true};
         ggml_context * stctx = ggml_init(stp);
-        ggml_tensor * t_qsel = ggml_new_tensor_2d(stctx, GGML_TYPE_F32, D, K);
+        // EdgeStackPlan selects distinct indices. Keep the full set of edge
+        // queries on Metal through gather, stack, scatter and both final heads.
+        auto * t_q0 = p->runner.is_metal ? ggml_new_tensor_2d(stctx, GGML_TYPE_F32, D, E) : nullptr;
+        auto * t_idx = t_q0 ? ggml_new_tensor_1d(stctx, GGML_TYPE_I32, K) : nullptr;
+        auto * t_qsel = t_q0 ? ggml_get_rows(stctx, t_q0, t_idx) : ggml_new_tensor_2d(stctx, GGML_TYPE_F32, D, K);
         ggml_tensor * t_mem = ggml_new_tensor_2d(stctx, GGML_TYPE_F32, D, T);
         ggml_tensor * mem_n = layer_norm(stctx, t_mem, p->stack_mem_norm.w, p->stack_mem_norm.b);
         std::vector<ggml_tensor *> t_biases(p->cfg.stack_layers);
@@ -1240,21 +1277,38 @@ int32_t mg_pruner_upper(
             const auto & sl = p->stack_layers[l];
             t_biases[l] = ggml_new_tensor_3d(stctx, GGML_TYPE_F32, K, K, H);
             ggml_tensor * h1 = layer_norm(stctx, cur, sl.norm1.w, sl.norm1.b);
-            cur = ggml_add(stctx, cur, run_mha_self(stctx, h1, sl.self_attn, H, t_biases[l], gpu_f32));
+            cur = ggml_add(stctx, cur, run_mha_self(stctx, h1, sl.self_attn, H, t_biases[l], gpu_f32, p->runner.is_metal));
             ggml_tensor * h2 = layer_norm(stctx, cur, sl.norm2.w, sl.norm2.b);
-            cur = ggml_add(stctx, cur, run_mha_cross(stctx, h2, mem_n, sl.cross_attn, H, gpu_f32));
+            cur = ggml_add(stctx, cur, run_mha_cross(stctx, h2, mem_n, sl.cross_attn, H, gpu_f32, p->runner.is_metal));
             ggml_tensor * h3 = layer_norm(stctx, cur, sl.norm3.w, sl.norm3.b);
             cur = ggml_add(stctx, cur, run_ffn(stctx, h3, sl.fc1, sl.fc2, gpu_f32));
         }
-        ggml_cgraph * stgf = ggml_new_graph(stctx);
-        ggml_build_forward_expand(stgf, cur);
+        ScoreHead head{};
+        ggml_cgraph * stgf;
+        if (t_q0) {
+            head = build_score_head(stctx, ggml_set_rows(stctx, t_q0, cur, t_idx), p->final_scores);
+            stgf = score_graph(stctx, head);
+        } else {
+            stgf = ggml_new_graph(stctx);
+            ggml_build_forward_expand(stgf, cur);
+        }
         p->runner.alloc_graph(stgf);
-        ggml_backend_tensor_set(t_qsel, q_sel.data(), 0, q_sel.size() * sizeof(float));
+        if (t_q0) {
+            ggml_backend_tensor_set(t_q0, q0.data(), 0, q0.size() * sizeof(float));
+            ggml_backend_tensor_set(t_idx, stack_indices, 0, (size_t)K * sizeof(int32_t));
+        } else {
+            ggml_backend_tensor_set(t_qsel, q_sel.data(), 0, q_sel.size() * sizeof(float));
+        }
         ggml_backend_tensor_set(t_mem, mem_host.data(), 0, mem_host.size() * sizeof(float));
         for (int32_t l = 0; l < p->cfg.stack_layers; ++l) {
-            ggml_backend_tensor_set(t_biases[l], layer_biases[l].data(), 0, layer_biases[l].size() * sizeof(float));
+            ggml_backend_tensor_set(t_biases[l], layer_biases.data() + l * bias_size, 0, bias_size * sizeof(float));
         }
         p->runner.compute_graph(stgf);
+        if (t_q0) {
+            read_score_head(p, head, E, out_phi, out_left, out_right);
+            ggml_free(stctx);
+            return 0;
+        }
         ggml_backend_tensor_get(cur, q_sel.data(), 0, q_sel.size() * sizeof(float));
         ggml_free(stctx);
 
@@ -1264,7 +1318,16 @@ int32_t mg_pruner_upper(
     }
 
     // 5. Final unary + factor head
-    run_scores_head(p, q0.data(), E, p->final_scores, out_phi, out_left, out_right);
+    ggml_init_params hp{ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true};
+    auto * hctx = ggml_init(hp);
+    auto * t_q = ggml_new_tensor_2d(hctx, GGML_TYPE_F32, D, E);
+    auto head = build_score_head(hctx, t_q, p->final_scores);
+    auto * hgf = score_graph(hctx, head);
+    p->runner.alloc_graph(hgf);
+    ggml_backend_tensor_set(t_q, q0.data(), 0, q0.size() * sizeof(float));
+    p->runner.compute_graph(hgf);
+    read_score_head(p, head, E, out_phi, out_left, out_right);
+    ggml_free(hctx);
     return 0;
 }
 

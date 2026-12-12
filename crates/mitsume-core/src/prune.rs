@@ -90,7 +90,9 @@ pub fn prune_dag_homophone_safe_with_protected(starts: &[u16], ends: &[u16], mar
     let has_regret = regret.len() == e_count;
     let mut keep = vec![false; e_count];
     let mut protected = vec![false; e_count];
-    let mut best_spans: FxHashMap<(u16, u16), Vec<u32>> = FxHashMap::default();
+    let mut best_spans: FxHashMap<(u16, u16), Vec<u32>> =
+        FxHashMap::with_capacity_and_hasher(best_path.len(), Default::default());
+    let mut alternative_spans: FxHashMap<(u16, u16), Vec<usize>> = FxHashMap::default();
 
     for &bi in best_path {
         let idx = bi as usize;
@@ -114,12 +116,13 @@ pub fn prune_dag_homophone_safe_with_protected(starts: &[u16], ends: &[u16], mar
         if marginals[i] >= config.tau || (has_regret && regret[i] <= config.max_regret) {
             keep[i] = true;
         }
-    }
-
-    // Group edges sharing a span with any edge on the 1-best path.
-    for i in 0..e_count {
-        if let Some(list) = best_spans.get_mut(&(starts[i], ends[i])) {
+        // Homophone protection below can only change keep for a best span.
+        // Group the disjoint alternative spans here to avoid a second hash pass.
+        let key = (starts[i], ends[i]);
+        if let Some(list) = best_spans.get_mut(&key) {
             list.push(i as u32);
+        } else if has_regret && (keep[i] || regret[i] <= 12.0) {
+            alternative_spans.entry(key).or_default().push(i);
         }
     }
 
@@ -128,6 +131,7 @@ pub fn prune_dag_homophone_safe_with_protected(starts: &[u16], ends: &[u16], mar
     let mut protected_homophones = Vec::new();
     let extra_per_span = config.k_hom.saturating_sub(1);
     if extra_per_span > 0 {
+        let mut ranked = Vec::new();
         for &bi in best_path {
             let bi_usize = bi as usize;
             if bi_usize >= e_count {
@@ -147,7 +151,8 @@ pub fn prune_dag_homophone_safe_with_protected(starts: &[u16], ends: &[u16], mar
             if best_is_hira && span_len == 1 && best_attn >= 0.985 {
                 continue;
             }
-            let mut ranked: Vec<u32> = cands
+            ranked.clear();
+            ranked.extend(cands
                 .iter()
                 .copied()
                 .filter(|&i| {
@@ -156,9 +161,8 @@ pub fn prune_dag_homophone_safe_with_protected(starts: &[u16], ends: &[u16], mar
                         && (marginals[iu] >= config.min_hom_m
                             || (has_regret && regret[iu] <= 14.0)
                             || phi[iu] >= best_phi - 12.0)
-                })
-                .collect();
-            ranked.sort_by(|&a, &b| {
+                }));
+            ranked.sort_unstable_by(|&a, &b| {
                 let (au, bu) = (a as usize, b as usize);
                 if has_regret {
                     regret[au]
@@ -183,7 +187,7 @@ pub fn prune_dag_homophone_safe_with_protected(starts: &[u16], ends: &[u16], mar
             } else {
                 extra_per_span
             };
-            for (rk, ci) in ranked.into_iter().enumerate() {
+            for (rk, &ci) in ranked.iter().enumerate() {
                 let cu = ci as usize;
                 let keep_it = if rk < span_extra {
                     true
@@ -217,15 +221,8 @@ pub fn prune_dag_homophone_safe_with_protected(starts: &[u16], ends: &[u16], mar
     //       - on very strong non-best spans (`min_r <= 5.0`), also protect top unary-`phi` contenders
     //         (`m >= tau && regret <= 9.0`) to guard against Pruner transition bias on rare compounds.
     if has_regret {
-        let mut by_span: FxHashMap<(u16, u16), Vec<usize>> = FxHashMap::default();
-        for i in 0..e_count {
-            let key = (starts[i], ends[i]);
-            if !best_spans.contains_key(&key) && (keep[i] || regret[i] <= 12.0) {
-                by_span.entry(key).or_default().push(i);
-            }
-        }
-        for ((s, e), mut list) in by_span {
-            list.sort_by(|&a, &b| {
+        for ((s, e), mut list) in alternative_spans {
+            list.sort_unstable_by(|&a, &b| {
                 regret[a]
                     .total_cmp(&regret[b])
                     .then_with(|| marginals[b].total_cmp(&marginals[a]))
@@ -268,12 +265,13 @@ pub fn prune_dag_homophone_safe_with_protected(starts: &[u16], ends: &[u16], mar
     let cap = (protected_count + min_seg_budget).max((config.max_epc * n as f32).round() as usize);
     if keep_count > cap {
         let mut extras: Vec<usize> = (0..e_count).filter(|&i| keep[i] && !protected[i]).collect();
-        if has_regret {
-            extras.sort_by(|&a, &b| regret[a].total_cmp(&regret[b]).then_with(|| a.cmp(&b)));
-        } else {
-            extras.sort_by(|&a, &b| marginals[b].total_cmp(&marginals[a]).then_with(|| a.cmp(&b)));
-        }
         let allow_extras = cap - protected_count;
+        // Only membership matters here. The original index resolves every tie.
+        if has_regret {
+            extras.select_nth_unstable_by(allow_extras, |&a, &b| regret[a].total_cmp(&regret[b]).then_with(|| a.cmp(&b)));
+        } else {
+            extras.select_nth_unstable_by(allow_extras, |&a, &b| marginals[b].total_cmp(&marginals[a]).then_with(|| a.cmp(&b)));
+        }
         for &drop_idx in extras.iter().skip(allow_extras) {
             keep[drop_idx] = false;
         }
@@ -310,22 +308,23 @@ pub fn prune_dag_homophone_safe_with_protected(starts: &[u16], ends: &[u16], mar
         }
     }
 
-    let mut edges = Vec::new();
-    let mut dag_marginals = Vec::new();
-    let mut dag_attn_marginals = Vec::new();
-    let mut surviving = vec![false; e_count];
+    let capacity = keep_count.min(cap);
+    let mut edges = Vec::with_capacity(capacity);
+    let mut dag_marginals = Vec::with_capacity(capacity);
+    let mut dag_attn_marginals = Vec::with_capacity(capacity);
     for i in 0..e_count {
         if keep[i] {
             let (s, t) = (starts[i] as usize, ends[i] as usize);
             if s <= n && t <= n && fwd[s] && bwd[t] {
-                surviving[i] = true;
                 edges.push(i as u32);
                 dag_marginals.push(marginals[i]);
                 dag_attn_marginals.push(attn_marginals.get(i).copied().unwrap_or(marginals[i]));
+            } else {
+                keep[i] = false;
             }
         }
     }
-    protected_homophones.retain(|&e| surviving[e as usize]);
+    protected_homophones.retain(|&e| keep[e as usize]);
 
     PrunedDag {
         edges,

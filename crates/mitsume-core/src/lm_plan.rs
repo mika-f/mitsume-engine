@@ -174,10 +174,11 @@ pub fn find_unanimous_bridge_prefix(
         return (0, String::new(), Vec::new());
     }
     let mut cover = vec![0usize; lattice_len];
-    let mut by_start: Vec<Vec<usize>> = vec![Vec::new(); lattice_len];
+    let mut by_start = vec![None; lattice_len];
     for (i, e) in edges.iter().enumerate() {
         if e.lattice_start < e.lattice_end && e.lattice_end <= lattice_len {
-            by_start[e.lattice_start].push(i);
+            // Multiple starts at this position also make cover[start] > 1.
+            by_start[e.lattice_start] = Some(i);
             for c in &mut cover[e.lattice_start..e.lattice_end] {
                 *c += 1;
             }
@@ -187,10 +188,7 @@ pub fn find_unanimous_bridge_prefix(
     let mut surface = String::new();
     let mut chain = Vec::new();
     while pos < lattice_len {
-        if by_start[pos].len() != 1 {
-            break;
-        }
-        let ei = by_start[pos][0];
+        let Some(ei) = by_start[pos] else { break };
         let e = &edges[ei];
         if e.lattice_end >= lattice_len {
             // Leave at least one active span in the DAG.
@@ -236,6 +234,45 @@ pub fn expected_positions(edges: &[DagEdgeView], lattice_len: usize) -> Vec<f64>
 }
 
 // ---------- Forward DAG Trie Plan + Incremental Cache ----------
+
+/// Most trie nodes have a single owner, or owners with the same boundary.
+/// Cache their log bias once, keeping edge order for any mixed-boundary sum.
+#[derive(Default)]
+struct TrieOwners {
+    boundary: usize,
+    weight: f32,
+    log_weight: f32,
+    others: Vec<(usize, f32)>,
+}
+
+impl TrieOwners {
+    fn add(&mut self, boundary: usize, weight: f32, log_weight: f32) {
+        if self.weight == 0.0 {
+            self.boundary = boundary;
+            self.weight = weight;
+            self.log_weight = log_weight;
+        } else if self.others.is_empty() && self.boundary == boundary {
+            self.weight += weight;
+            self.log_weight = self.weight.ln();
+        } else {
+            self.others.push((boundary, weight));
+        }
+    }
+
+    // Each owner weight has already been clamped to at least eps.
+    fn bias(&self, visible: impl Fn(usize) -> bool) -> Option<f32> {
+        if self.others.is_empty() {
+            return visible(self.boundary).then_some(self.log_weight);
+        }
+        let mut sum = if visible(self.boundary) { self.weight } else { 0.0 };
+        for &(boundary, weight) in &self.others {
+            if visible(boundary) {
+                sum += weight;
+            }
+        }
+        (sum > 0.0).then(|| sum.ln())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DagEdgeKey {
@@ -339,57 +376,54 @@ impl ForwardDagPlan {
         let mut dag_pos: Vec<i32> = Vec::with_capacity(e_count * 2);
         let mut node_start: Vec<usize> = Vec::with_capacity(e_count * 2);
         let mut node_parent: Vec<i32> = Vec::with_capacity(e_count * 2);
-        let mut node_owners: Vec<Vec<(usize, f32)>> = Vec::with_capacity(e_count * 2);
-        let mut trie_map: FxHashMap<(usize, i32, i32), usize> = FxHashMap::default();
-        let mut edge_nodes: Vec<Vec<usize>> = Vec::with_capacity(e_count);
-        let mut edge_cids: Vec<Vec<i32>> = Vec::with_capacity(e_count);
+        let mut node_owners = Vec::with_capacity(e_count * 2);
+        let mut trie_map = FxHashMap::with_capacity_and_hasher(e_count * 2, Default::default());
+        // Every edge path references the trie token array directly.
+        let mut path_nodes = Vec::with_capacity(e_count * 2);
+        let mut offsets = Vec::with_capacity(e_count + 1);
         let mut by_start: Vec<Vec<usize>> = vec![Vec::new(); lattice_len + 1];
         let mut edge_keys: Vec<DagEdgeKey> = Vec::with_capacity(e_count);
         let mut edge_tok_ends: Vec<usize> = Vec::with_capacity(e_count);
 
         for (i, edge) in edges.iter().enumerate() {
-            let cids: Vec<i32> = edge.surface.chars().map(|c| vocab.id(c) as i32).collect();
+            offsets.push(path_nodes.len());
             if edge.lattice_start <= lattice_len {
                 by_start[edge.lattice_start].push(i);
             }
             let cm = edge.attn_marginal.max(eps);
+            let log_cm = cm.ln();
             edge_keys.push(DagEdgeKey {
                 start: edge.lattice_start,
                 end: edge.lattice_end,
                 surface: edge.surface.clone(),
-                quant_log_m: (cm.ln() * 2.0).round() as i16,
+                quant_log_m: (log_cm * 2.0).round() as i16,
             });
-            if cids.is_empty() {
-                edge_nodes.push(Vec::new());
-                edge_cids.push(Vec::new());
+            if edge.surface.is_empty() {
                 edge_tok_ends.push(dag_toks.len());
                 continue;
             }
             let base_pos = p_len + pos_map[edge.lattice_start.min(lattice_len)].round() as usize;
-            let mut nodes = Vec::with_capacity(cids.len());
             let mut parent = -1i32;
-            for (a, &tok) in cids.iter().enumerate() {
+            for (a, c) in edge.surface.chars().enumerate() {
+                let tok = vocab.id(c) as i32;
                 let key = (edge.lattice_start, parent, tok);
-                let node = if let Some(&existing) = trie_map.get(&key) {
-                    existing
-                } else {
+                let node = *trie_map.entry(key).or_insert_with(|| {
                     let id = dag_toks.len();
-                    trie_map.insert(key, id);
                     dag_toks.push(tok);
                     dag_pos.push((base_pos + a).min(1023) as i32);
                     node_start.push(edge.lattice_start);
                     node_parent.push(parent);
-                    node_owners.push(Vec::new());
+                    node_owners.push(TrieOwners::default());
                     id
-                };
-                node_owners[node].push((edge.lattice_end, cm));
-                nodes.push(node);
+                });
+                node_owners[node].add(edge.lattice_end, cm, log_cm);
+                path_nodes.push(node);
                 parent = node as i32;
             }
-            edge_nodes.push(nodes);
-            edge_cids.push(cids);
             edge_tok_ends.push(dag_toks.len());
         }
+        offsets.push(path_nodes.len());
+        let edge_nodes = |i: usize| &path_nodes[offsets[i]..offsets[i + 1]];
 
         let m_len = dag_toks.len();
         if m_len == 0 {
@@ -474,14 +508,7 @@ impl ForwardDagPlan {
                     continue;
                 }
                 for k in 0..m_len {
-                    let mut sum_m = 0.0f32;
-                    for &(e_end, om) in &node_owners[k] {
-                        if e_end <= ts {
-                            sum_m += om;
-                        }
-                    }
-                    if sum_m > 0.0 {
-                        let bias = sum_m.max(eps).ln();
+                    if let Some(bias) = node_owners[k].bias(|end| end <= ts) {
                         for &q in &nodes_by_start[ts] {
                             mask[(row_off + (q - q_start)) * cols + col_off + k] = bias;
                         }
@@ -562,25 +589,24 @@ impl ForwardDagPlan {
         let mut trans_idx: Vec<i32> = Vec::new();
 
         for i in 0..e_count {
-            let cids = &edge_cids[i];
-            let nodes = &edge_nodes[i];
-            if cids.is_empty() {
+            let nodes = edge_nodes(i);
+            if nodes.is_empty() {
                 continue;
             }
             if edges[i].lattice_start == 0 {
                 if out_deg[0] > 1 {
                     bos_idx[i] = q_rows.len() as i32;
                     q_rows.push(0);
-                    q_toks.push(cids[0]);
+                    q_toks.push(dag_toks[nodes[0]]);
                 } else {
                     bos_idx[i] = -2;
                 }
             }
-            if cids.len() > 1 && !is_bridge[i] {
-                unary_ranges[i] = (q_rows.len(), cids.len() - 1);
-                for a in 1..cids.len() {
+            if nodes.len() > 1 && !is_bridge[i] {
+                unary_ranges[i] = (q_rows.len(), nodes.len() - 1);
+                for a in 1..nodes.len() {
                     q_rows.push(1 + nodes[a - 1] as i32);
-                    q_toks.push(cids[a]);
+                    q_toks.push(dag_toks[nodes[a]]);
                 }
             }
             if edges[i].lattice_end == lattice_len {
@@ -594,13 +620,13 @@ impl ForwardDagPlan {
             }
         }
         for i in 0..e_count {
-            let nodes = &edge_nodes[i];
+            let nodes = edge_nodes(i);
             if nodes.is_empty() || edges[i].lattice_end > lattice_len {
                 continue;
             }
             let last_row = 1 + *nodes.last().unwrap() as i32;
             for &j in &by_start[edges[i].lattice_end] {
-                if !edge_cids[j].is_empty() {
+                if let Some(&first) = edge_nodes(j).first() {
                     trans_from.push(i as u32);
                     trans_to.push(j as u32);
                     if is_bridge[i] && is_bridge[j] {
@@ -608,7 +634,7 @@ impl ForwardDagPlan {
                     } else {
                         trans_idx.push(q_rows.len() as i32);
                         q_rows.push(last_row);
-                        q_toks.push(edge_cids[j][0]);
+                        q_toks.push(dag_toks[first]);
                     }
                 }
             }
@@ -729,47 +755,44 @@ impl ReverseDagPlan {
         let mut pos: Vec<i32> = vec![0];
         let mut node_end: Vec<i32> = vec![-1];
         let mut node_parent: Vec<i32> = vec![-1];
-        let mut node_owners: Vec<Vec<(usize, f32)>> = vec![Vec::new()];
-        let mut trie_map: FxHashMap<(usize, i32, i32), usize> = FxHashMap::default();
-        let mut edge_nodes: Vec<Vec<usize>> = Vec::with_capacity(e_count);
-        let mut edge_rcids: Vec<Vec<i32>> = Vec::with_capacity(e_count);
+        let mut node_owners = Vec::with_capacity(e_count * 2 + 1);
+        node_owners.push(TrieOwners::default()); // reverse BOS
+        let mut trie_map = FxHashMap::with_capacity_and_hasher(e_count * 2, Default::default());
+        let mut path_nodes = Vec::with_capacity(e_count * 2);
+        let mut offsets = Vec::with_capacity(e_count + 1);
         let mut by_start: Vec<Vec<usize>> = vec![Vec::new(); lattice_len + 1];
 
         for (i, edge) in edges.iter().enumerate() {
-            let rcids: Vec<i32> = edge.surface.chars().rev().map(|c| vocab.id(c) as i32).collect();
+            offsets.push(path_nodes.len());
             if edge.lattice_start <= lattice_len {
                 by_start[edge.lattice_start].push(i);
             }
-            if rcids.is_empty() {
-                edge_nodes.push(Vec::new());
-                edge_rcids.push(Vec::new());
+            if edge.surface.is_empty() {
                 continue;
             }
             let cm = edge.attn_marginal.max(eps);
+            let log_cm = cm.ln();
             let base_pos = 1 + (total_len - pos_map[edge.lattice_end.min(lattice_len)]).max(0.0).round() as usize;
-            let mut nodes = Vec::with_capacity(rcids.len());
             let mut parent = 0i32;
-            for (a, &tok) in rcids.iter().enumerate() {
+            for (a, c) in edge.surface.chars().rev().enumerate() {
+                let tok = vocab.id(c) as i32;
                 let key = (edge.lattice_end, parent, tok);
-                let node = if let Some(&existing) = trie_map.get(&key) {
-                    existing
-                } else {
+                let node = *trie_map.entry(key).or_insert_with(|| {
                     let id = toks.len();
-                    trie_map.insert(key, id);
                     toks.push(tok);
                     pos.push((base_pos + a).min(1023) as i32);
                     node_end.push(edge.lattice_end as i32);
                     node_parent.push(parent);
-                    node_owners.push(Vec::new());
+                    node_owners.push(TrieOwners::default());
                     id
-                };
-                node_owners[node].push((edge.lattice_start, cm));
-                nodes.push(node);
+                });
+                node_owners[node].add(edge.lattice_start, cm, log_cm);
+                path_nodes.push(node);
                 parent = node as i32;
             }
-            edge_nodes.push(nodes);
-            edge_rcids.push(rcids);
         }
+        offsets.push(path_nodes.len());
+        let edge_nodes = |i: usize| &path_nodes[offsets[i]..offsets[i + 1]];
 
         let t_len = toks.len();
         if t_len <= 1 {
@@ -810,14 +833,7 @@ impl ReverseDagPlan {
                 continue;
             }
             for k in 1..t_len {
-                let mut sum_m = 0.0f32;
-                for &(e_start, om) in &node_owners[k] {
-                    if e_start >= te {
-                        sum_m += om;
-                    }
-                }
-                if sum_m > 0.0 {
-                    let bias = sum_m.max(eps).ln();
+                if let Some(bias) = node_owners[k].bias(|start| start >= te) {
                     for &q in &nodes_by_end[te] {
                         mask[q * t_len + k] = bias;
                     }
@@ -835,21 +851,20 @@ impl ReverseDagPlan {
         let mut trans_idx: Vec<i32> = Vec::new();
 
         for i in 0..e_count {
-            let rcids = &edge_rcids[i];
-            let nodes = &edge_nodes[i];
-            if rcids.is_empty() {
+            let nodes = edge_nodes(i);
+            if nodes.is_empty() {
                 continue;
             }
             if edges[i].lattice_end == lattice_len {
                 eos_idx[i] = q_rows.len() as i32;
                 q_rows.push(0);
-                q_toks.push(rcids[0]);
+                q_toks.push(toks[nodes[0]]);
             }
-            if rcids.len() > 1 {
-                unary_ranges[i] = (q_rows.len(), rcids.len() - 1);
-                for a in 1..rcids.len() {
+            if nodes.len() > 1 {
+                unary_ranges[i] = (q_rows.len(), nodes.len() - 1);
+                for a in 1..nodes.len() {
                     q_rows.push(nodes[a - 1] as i32);
-                    q_toks.push(rcids[a]);
+                    q_toks.push(toks[nodes[a]]);
                 }
             }
             if edges[i].lattice_start == 0 {
@@ -859,12 +874,13 @@ impl ReverseDagPlan {
             }
         }
         for i in 0..e_count {
-            if edge_rcids[i].is_empty() || edges[i].lattice_end > lattice_len {
+            let nodes = edge_nodes(i);
+            if nodes.is_empty() || edges[i].lattice_end > lattice_len {
                 continue;
             }
-            let target_tok = edge_rcids[i][0];
+            let target_tok = toks[nodes[0]];
             for &j in &by_start[edges[i].lattice_end] {
-                if let Some(&last_j) = edge_nodes[j].last() {
+                if let Some(&last_j) = edge_nodes(j).last() {
                     trans_from.push(i as u32);
                     trans_to.push(j as u32);
                     trans_idx.push(q_rows.len() as i32);
@@ -934,21 +950,13 @@ pub struct ExactForwardPlan {
 impl ExactForwardPlan {
     pub fn build(vocab: &Vocab, context: &str, max_context: usize, candidates: &[&str]) -> Self {
         let (ctx_slice, prefix_ids) = encode_forward_prefix(vocab, context, max_context);
-        let rows: Vec<Vec<i32>> = candidates
-            .iter()
-            .map(|c| {
-                let mut v: Vec<i32> = c.chars().map(|ch| vocab.id(ch) as i32).collect();
-                v.push(EOS as i32);
-                v
-            })
-            .collect();
-        let n_cands = rows.len();
-        let max_c = rows.iter().map(Vec::len).max().unwrap_or(0);
+        let n_cands = candidates.len();
+        let max_c = candidates.iter().map(|c| c.chars().count() + 1).max().unwrap_or(0);
         let mut targets = vec![PAD as i32; n_cands * max_c];
         let mut keep = vec![0.0f32; n_cands * max_c];
-        for (r, row) in rows.iter().enumerate() {
-            for (t, &tok) in row.iter().enumerate() {
-                targets[r * max_c + t] = tok;
+        for (r, cand) in candidates.iter().enumerate() {
+            for (t, tok) in vocab.encode(cand).chain([EOS]).enumerate() {
+                targets[r * max_c + t] = tok as i32;
                 keep[r * max_c + t] = 1.0;
             }
         }
@@ -992,48 +1000,29 @@ impl ExactReversePlan {
         } else {
             Vec::new()
         };
-        let mut seqs: Vec<Vec<i32>> = Vec::with_capacity(candidates.len());
-        let mut sep_pos: Vec<usize> = Vec::with_capacity(candidates.len());
-        for cand in candidates {
-            let rc: Vec<i32> = cand.chars().rev().map(|c| vocab.id(c) as i32).collect();
-            let mut seq = Vec::with_capacity(rc.len() + ctx_rev.len() + 3);
-            seq.push(rev_bos);
-            seq.extend_from_slice(&rc);
-            seq.push(SEP as i32);
-            sep_pos.push(1 + rc.len());
-            if !ctx_rev.is_empty() {
-                seq.extend_from_slice(&ctx_rev);
-                seq.push(EOS as i32);
-            }
-            seqs.push(seq);
-        }
-        let n_cands = seqs.len();
-        let max_t = seqs.iter().map(Vec::len).max().unwrap_or(0);
-        if max_t <= 1 {
-            return Self {
-                n_cands,
-                seq_len: 0,
-                inputs: Vec::new(),
-                targets: Vec::new(),
-                out_mask: Vec::new(),
-                ctx_mask: Vec::new(),
-            };
-        }
-        let seq_len = max_t - 1;
+        let n_cands = candidates.len();
+        let ctx_len = if ctx_rev.is_empty() { 0 } else { ctx_rev.len() + 1 };
+        let seq_len = candidates.iter().map(|c| c.chars().count() + 1 + ctx_len).max().unwrap_or(0);
         let mut inputs = vec![PAD as i32; n_cands * seq_len];
         let mut targets = vec![PAD as i32; n_cands * seq_len];
         let mut out_mask = vec![0.0f32; n_cands * seq_len];
         let mut ctx_mask = vec![0.0f32; n_cands * seq_len];
-        for (r, seq) in seqs.iter().enumerate() {
-            for t in 0..(seq.len() - 1) {
-                inputs[r * seq_len + t] = seq[t];
-                targets[r * seq_len + t] = seq[t + 1];
-                if t < sep_pos[r] {
-                    out_mask[r * seq_len + t] = 1.0;
-                } else {
-                    ctx_mask[r * seq_len + t] = 1.0;
-                }
+        for (r, cand) in candidates.iter().enumerate() {
+            let start = r * seq_len;
+            let mut end = start;
+            for tok in cand.chars().rev().map(|c| vocab.id(c)).chain([SEP]) {
+                targets[end] = tok as i32;
+                end += 1;
             }
+            out_mask[start..end].fill(1.0);
+            if ctx_len > 0 {
+                targets[end..end + ctx_rev.len()].copy_from_slice(&ctx_rev);
+                targets[end + ctx_rev.len()] = EOS as i32;
+                ctx_mask[end..end + ctx_len].fill(1.0);
+                end += ctx_len;
+            }
+            inputs[start] = rev_bos;
+            inputs[start + 1..end].copy_from_slice(&targets[start..end - 1]);
         }
         Self {
             n_cands,
@@ -1105,7 +1094,7 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
     }
 
     let lattice_len = conv.lattice_len();
-    let dag_edges: Vec<DagEdgeView> = match conv.pruned_dag() {
+    let mut dag_edges: Vec<DagEdgeView> = match conv.pruned_dag() {
         Some(dag) => dag
             .edges
             .iter()
@@ -1146,35 +1135,31 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
     let (bridge_cut, bridge_surface, bridge_chain) = find_unanimous_bridge_prefix(&dag_edges, lattice_len);
     let eff_context_owned: String;
     let eff_context: &str;
-    let mut sub_edges: Vec<DagEdgeView> = Vec::new();
+    let full_edge_count = dag_edges.len();
     let mut sub_to_full: Vec<usize> = Vec::new();
     let (active_edges, active_len): (&[DagEdgeView], usize) = if bridge_cut > 0 && bridge_cut < lattice_len {
         eff_context_owned = format!("{context}{bridge_surface}");
         eff_context = &eff_context_owned;
-        sub_edges.reserve(dag_edges.len());
         sub_to_full.reserve(dag_edges.len());
-        for (i, e) in dag_edges.iter().enumerate() {
-            if e.lattice_start >= bridge_cut && e.lattice_end <= lattice_len {
-                sub_edges.push(DagEdgeView {
-                    lattice_start: e.lattice_start - bridge_cut,
-                    lattice_end: e.lattice_end - bridge_cut,
-                    surface: e.surface.clone(),
-                    attn_marginal: e.attn_marginal,
-                });
-                sub_to_full.push(i);
+        let mut index = 0;
+        dag_edges.retain_mut(|e| {
+            let keep = e.lattice_start >= bridge_cut && e.lattice_end <= lattice_len;
+            if keep {
+                e.lattice_start -= bridge_cut;
+                e.lattice_end -= bridge_cut;
+                sub_to_full.push(index);
             }
-        }
-        (&sub_edges, lattice_len - bridge_cut)
+            index += 1;
+            keep
+        });
+        (&dag_edges, lattice_len - bridge_cut)
     } else {
         eff_context = context;
         (&dag_edges, lattice_len)
     };
 
     let lift_potentials = |sub_pot: &DagPotentials| -> DagPotentials {
-        if bridge_cut == 0 || bridge_cut >= lattice_len {
-            return sub_pot.clone();
-        }
-        let mut full = DagPotentials::empty(dag_edges.len());
+        let mut full = DagPotentials::empty(full_edge_count);
         if let Some(&first_b) = bridge_chain.first() {
             full.bos[first_b] = 0.0;
         }
@@ -1238,6 +1223,8 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
     let has_exact = cfg.verify_gate > 0.0;
 
     let run_fuse = |conv: &mut Conversion, pot: &DagPotentials, fuse_time: &mut Duration| -> Result<Vec<Candidate>> {
+        let lifted = (bridge_cut > 0 && bridge_cut < lattice_len).then(|| lift_potentials(pot));
+        let pot = lifted.as_ref().unwrap_or(pot);
         let tf = Instant::now();
         let res = engine.fuse_dag_lm(
             conv,
@@ -1407,8 +1394,7 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
     };
 
     let (candidates, order) = if has_rev && cfg.rev_gate.is_finite() {
-        let full_fwd_pot = lift_potentials(&sub_pot);
-        let fwd_fused = run_fuse(conv, &full_fwd_pot, &mut fuse_time)?;
+        let fwd_fused = run_fuse(conv, &sub_pot, &mut fuse_time)?;
         let fwd_margin = if fwd_fused.len() >= 2 {
             fwd_fused[0].score - fwd_fused[1].score
         } else {
@@ -1427,8 +1413,7 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
             rev_time += tr.elapsed();
             sub_pot.add_reverse(&rpot, eff_rw);
 
-            let full_bi_pot = lift_potentials(&sub_pot);
-            let bi_fused = run_fuse(conv, &full_bi_pot, &mut fuse_time)?;
+            let bi_fused = run_fuse(conv, &sub_pot, &mut fuse_time)?;
             let bi_margin = if bi_fused.len() >= 2 {
                 bi_fused[0].score - bi_fused[1].score
             } else {
@@ -1459,8 +1444,7 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
             rev_time += tr.elapsed();
             sub_pot.add_reverse(&rpot, eff_rw);
         }
-        let full_bi_pot = lift_potentials(&sub_pot);
-        let bi_fused = run_fuse(conv, &full_bi_pot, &mut fuse_time)?;
+        let bi_fused = run_fuse(conv, &sub_pot, &mut fuse_time)?;
         let bi_margin = if bi_fused.len() >= 2 {
             bi_fused[0].score - bi_fused[1].score
         } else {
@@ -1530,6 +1514,40 @@ mod tests {
         let rplan = ReverseDagPlan::build(&vocab, 7459, &edges, 3, &pos);
         assert_eq!(rplan.toks[0], 7459);
         assert_eq!(rplan.toks.len(), 5); // rev_bos + 字, 漢, じ, 感
+    }
+
+    #[test]
+    fn shared_trie_bias_counts_only_visible_owners() {
+        let vocab = Vocab::from_chars(&"abcdef".chars().map(String::from).collect::<Vec<_>>());
+        let edges = [(0, 2, "ab", 0.2), (0, 2, "ac", 0.3), (0, 3, "ad", 0.4),
+                     (2, 4, "e", 0.5), (3, 4, "f", 0.5)]
+            .map(|(lattice_start, lattice_end, text, attn_marginal)| DagEdgeView {
+                lattice_start, lattice_end, surface: text.into(), attn_marginal,
+            });
+        let mut cache = ForwardDagCache::default();
+        let plan = ForwardDagPlan::build(&vocab, "", 120, &edges, 4, &expected_positions(&edges, 4), &mut cache);
+        let p = plan.prefix_len;
+        assert_eq!(plan.dag_toks, vec![5, 6, 7, 8, 9, 10]);
+        assert_eq!(plan.mask[(p + 4) * plan.mask_cols + p], (0.2f32 + 0.3).ln());
+        assert_eq!(plan.mask[(p + 5) * plan.mask_cols + p], (0.2f32 + 0.3 + 0.4).ln());
+    }
+
+    #[test]
+    fn exact_plans_preserve_padding_empty_candidates_and_context_boundaries() {
+        let vocab = Vocab::from_chars(&["漢".into(), "字".into()]);
+        let candidates = ["漢字", ""];
+        let f = ExactForwardPlan::build(&vocab, "", 120, &candidates);
+        assert_eq!(f.targets, [5, 6, 4, 4, 0, 0]);
+        assert_eq!(f.keep, [1., 1., 1., 1., 0., 0.]);
+        let r = ExactReversePlan::build(&vocab, "字漢", 1, 7, &candidates);
+        assert_eq!(r.inputs, [7, 6, 5, 3, 5, 7, 3, 5, 0, 0]);
+        assert_eq!(r.targets, [6, 5, 3, 5, 4, 3, 5, 4, 0, 0]);
+        assert_eq!(r.out_mask, [1., 1., 1., 0., 0., 1., 0., 0., 0., 0.]);
+        assert_eq!(r.ctx_mask, [0., 0., 0., 1., 1., 0., 1., 1., 0., 0.]);
+        let r = ExactReversePlan::build(&vocab, "", 1, 7, &[""]);
+        assert_eq!(r.inputs, [7]);
+        assert_eq!(r.targets, [3]);
+        assert_eq!(ExactReversePlan::build(&vocab, "漢", 1, 7, &[]).seq_len, 0);
     }
 
     #[test]

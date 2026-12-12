@@ -85,9 +85,17 @@ struct Sme2PackedWeight {
             const size_t lsz = kai_get_lhs_packed_size_lhs_pack_bf16p2vlx2_f32_sme2(M, K, mr, kr, sr);
             if (scratch.lhs_sme2.size() < lsz) scratch.lhs_sme2.resize(lsz);
             kai_run_lhs_pack_bf16p2vlx2_f32_sme2(M, K, mr, kr, sr, 0, x, K * sizeof(float), scratch.lhs_sme2.data());
-            kai_run_matmul_clamp_f32_bf16p2vlx2_bf16p2vlx2_2vlx2vl_sme2_mopa(
-                M, N, K, scratch.lhs_sme2.data(), rhs_packed.data(), out,
-                N * sizeof(float), sizeof(float), -FLT_MAX, FLT_MAX);
+            // KleidiAI loops over M before N. Bound the RHS working set
+            // across M tiles without splitting the K reduction or repacking.
+            const size_t panels = std::max<size_t>(1, (1024 * 1024) / (nr * K * sizeof(uint16_t)));
+            const size_t nc = M > mr ? panels * nr : N;
+            for (size_t j = 0; j < N; j += nc) {
+                const size_t off = j == 0 ? 0 :
+                    kai_get_rhs_packed_offset_matmul_clamp_f32_bf16p2vlx2_bf16p2vlx2_2vlx2vl_sme2_mopa(j, K);
+                kai_run_matmul_clamp_f32_bf16p2vlx2_bf16p2vlx2_2vlx2vl_sme2_mopa(
+                    M, std::min(nc, N - j), K, scratch.lhs_sme2.data(), rhs_packed.data() + off, out + j,
+                    N * sizeof(float), sizeof(float), -FLT_MAX, FLT_MAX);
+            }
             return;
         }
 #endif
@@ -104,6 +112,7 @@ struct Sme2PackedWeight {
 
 struct DirectLMBlock {
     int32_t ffn_dim = 0;
+    int32_t attention_owner = 0;
     std::vector<float> ln1_w, ln1_b;
     std::vector<float> ln2_w, ln2_b;
     Sme2PackedWeight qkv;
@@ -137,21 +146,18 @@ struct DirectSme2CharLM {
     std::vector<float> rope_cos;
     std::vector<float> rope_sin;
 
-    // KV & state caches (layout [H, len, hd] F32)
+    // [prefix | DAG | spare capacity] for each KV head, with a stable
+    // stride across keystrokes and no separate prefix/DAG copies.
+    struct KVLayer { std::vector<float> k, v; };
+    std::vector<KVLayer> kv_cache;
+    int32_t kv_stride = 0;
     std::vector<int32_t> cached_prefix_ids;
-    std::vector<std::vector<float>> prefix_k;
-    std::vector<std::vector<float>> prefix_v;
     std::vector<float> prefix_last; // [D]
-
     int32_t cached_dag_len = 0;
-    std::vector<std::vector<float>> dag_k;
-    std::vector<std::vector<float>> dag_v;
     std::vector<float> dag_norm; // [M, D]
     // Lossless Exact-DAG Trie index: maps ((parent_dag_idx + 1) << 32 | tok) -> dag_idx
     // for every DAG node whose attention mask is 100% identical to exact causal prefix-trie attention.
     std::unordered_map<uint64_t, int32_t> exact_dag_trie;
-    std::vector<std::vector<float>> full_k_scratch;
-    std::vector<std::vector<float>> full_v_scratch;
 
     // Reusable scratch buffers (zero per-call malloc/zero-init)
     DirectMatScratch lhs_scratch;
@@ -163,13 +169,15 @@ struct DirectSme2CharLM {
     std::vector<float> tmp_d_buf;
     std::vector<float> hid_buf;
     std::vector<float> hid2_buf;
-    std::vector<float> scores_buf;
+    std::vector<float> scores_buf, sparse_buf;
+    std::vector<int32_t> mask_row_off, mask_col_idx, mask_prefix;
+    std::vector<float> mask_col_val;
     std::vector<float> k_full_buf;
     std::vector<float> v_full_buf;
     std::vector<float> u_states_buf;
     std::vector<float> emb_tmp_buf;
     std::vector<float> u_low_buf;
-    std::vector<float> logits_buf;
+    std::vector<float> logits_buf, lse_buf;
 
     bool init(const MgCharLMConfig & c, const TensorMap & tmap, std::string & err) {
         cfg = c;
@@ -259,6 +267,8 @@ struct DirectSme2CharLM {
         const int32_t qkv_out = (H + 2 * kv_heads) * hd;
         max_ffn = 0;
         blocks.resize(L);
+        const bool mapped_attention = tmap.count("attns.0.qkv.weight") != 0;
+        std::unordered_map<int32_t, int32_t> attention_owners;
         for (int32_t l = 0; l < L; ++l) {
             auto & blk = blocks[l];
             std::vector<float> w_qkv, w_prj, w_fc_gate, w_fc1, w_fc2;
@@ -274,8 +284,20 @@ struct DirectSme2CharLM {
             }
             blk.ffn_dim = F;
             if (F > max_ffn) max_ffn = F;
-            blk.qkv.pack_nxk_f32(w_qkv.data(), (size_t)qkv_out, (size_t)D, use_sme2, use_int8);
-            blk.proj.pack_nxk_f32(w_prj.data(), (size_t)D, (size_t)D, use_sme2, use_int8);
+            // Decoupled layers can use the same attention weights. A
+            // layer-specific adapter has already been folded by the loader,
+            // so never share either projection when that layer has LoRA.
+            blk.attention_owner = l;
+            if (mapped_attention && l < cfg.attn_map_len) {
+                const std::string layer = "layers." + std::to_string(l) + ".";
+                if (!tmap.count(layer + "qkv_a.weight") && !tmap.count(layer + "proj_a.weight")) {
+                    blk.attention_owner = attention_owners.emplace(cfg.attn_map[l], l).first->second;
+                }
+            }
+            if (blk.attention_owner == l) {
+                blk.qkv.pack_nxk_f32(w_qkv.data(), (size_t)qkv_out, (size_t)D, use_sme2, use_int8);
+                blk.proj.pack_nxk_f32(w_prj.data(), (size_t)D, (size_t)D, use_sme2, use_int8);
+            }
             if (is_swiglu) {
                 std::vector<float> w_gu((size_t)(2 * F) * D);
                 std::memcpy(w_gu.data(), w_fc_gate.data(), w_fc_gate.size() * sizeof(float));
@@ -291,12 +313,10 @@ struct DirectSme2CharLM {
 
     void clear_cache() {
         cached_prefix_ids.clear();
-        prefix_k.clear();
-        prefix_v.clear();
+        kv_cache.clear();
+        kv_stride = 0;
         prefix_last.clear();
         cached_dag_len = 0;
-        dag_k.clear();
-        dag_v.clear();
         dag_norm.clear();
         exact_dag_trie.clear();
     }
@@ -378,15 +398,40 @@ struct DirectSme2CharLM {
         for (int32_t i = 0; i < D; ++i) out[i] = x[i] * inv * w[i];
     }
 
-    static inline void add_and_rmsnorm_row_f32(float * x, const float * delta, int32_t D, const float * w, float * out) {
-        float ss = 0.0f;
-        for (int32_t i = 0; i < D; ++i) {
-            float v = x[i] + delta[i];
-            x[i] = v;
-            ss += v * v;
+    // Keep each row contiguous. Interleaving rows lets Apple Clang
+    // contract the sum of squares into FMAs, changing BF16 projections.
+    template<bool Add>
+    static inline void rmsnorm_rows(const float * src, const float * delta, float * residual,
+                                     int32_t rows, int32_t D, const float * w, float * out) {
+        constexpr int batch = 1;
+        int32_t r = 0;
+        for (; r + batch <= rows; r += batch) {
+            float ss[batch] = {};
+            for (int32_t i = 0; i < D; ++i) {
+                for (int k = 0; k < batch; ++k) {
+                    const size_t idx = (size_t)(r + k) * D + i;
+                    float x = src[idx];
+                    if constexpr (Add) {
+                        x += delta[idx];
+                        residual[idx] = x;
+                    }
+                    ss[k] += x * x;
+                }
+            }
+            for (int k = 0; k < batch; ++k) {
+                const float inv = 1.0f / std::sqrt(ss[k] / (float)D + 1e-6f);
+                const size_t start = (size_t)(r + k) * D;
+                const float * x = (Add ? residual : src) + start;
+                for (int32_t i = 0; i < D; ++i) out[start + i] = x[i] * inv * w[i];
+            }
         }
-        const float inv = 1.0f / std::sqrt(ss / (float)D + 1e-6f);
-        for (int32_t i = 0; i < D; ++i) out[i] = x[i] * inv * w[i];
+        for (; r < rows; ++r) {
+            const size_t start = (size_t)r * D;
+            if constexpr (Add) {
+                for (int32_t i = 0; i < D; ++i) residual[start + i] = src[start + i] + delta[start + i];
+            }
+            rmsnorm_row_f32((Add ? residual : src) + start, D, w, out + start);
+        }
     }
 
     static inline void layernorm_rows(const float * x, int32_t rows, int32_t D,
@@ -397,9 +442,8 @@ struct DirectSme2CharLM {
                     layernorm_row_f32(x + (size_t)r * D, D, w, b, out + (size_t)r * D);
                 }
             } else {
-                for (int32_t r = r0; r < r1; ++r) {
-                    rmsnorm_row_f32(x + (size_t)r * D, D, w, out + (size_t)r * D);
-                }
+                const size_t start = (size_t)r0 * D;
+                rmsnorm_rows<false>(x + start, nullptr, nullptr, r1 - r0, D, w, out + start);
             }
         });
     }
@@ -443,6 +487,51 @@ struct DirectSme2CharLM {
         }
 #endif
     }
+
+    // Preserve the masks and reduction order of exp_sub_max_inplace.
+    // The running maximum is independent of lane grouping.
+    static inline float add_mask_max(const float * src, const float * mask, float * dst, int32_t n) {
+        float m = -INFINITY;
+        int32_t i = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+        float32x4_t mx = vdupq_n_f32(m);
+        for (; i + 4 <= n; i += 4) {
+            float32x4_t x = vaddq_f32(vld1q_f32(src + i), vld1q_f32(mask + i));
+            vst1q_f32(dst + i, x);
+            mx = vmaxnmq_f32(mx, x);
+        }
+        m = vmaxvq_f32(mx);
+#elif defined(__x86_64__) || defined(_M_X64)
+        if (mitsume_cpu::cpu_features().avx2_fma) return add_mask_max_avx2(src, mask, dst, n);
+#endif
+        for (; i < n; ++i) {
+            float x = src[i] + mask[i];
+            dst[i] = x;
+            if (x > m) m = x;
+        }
+        return m;
+    }
+
+#if defined(__x86_64__) || defined(_M_X64)
+    MITSUME_TARGET_AVX2 static inline float add_mask_max_avx2(
+        const float * src, const float * mask, float * dst, int32_t n
+    ) {
+        __m256 mx = _mm256_set1_ps(-INFINITY);
+        int32_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            __m256 x = _mm256_add_ps(_mm256_loadu_ps(src + i), _mm256_loadu_ps(mask + i));
+            _mm256_storeu_ps(dst + i, x);
+            mx = _mm256_max_ps(x, mx);
+        }
+        float m = mitsume_cpu::hmax256_ps(mx);
+        for (; i < n; ++i) {
+            float x = src[i] + mask[i];
+            dst[i] = x;
+            if (x > m) m = x;
+        }
+        return m;
+    }
+#endif
 
     static inline float exp_sub_max_inplace(float * arr, int32_t n, float m) {
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -503,39 +592,35 @@ struct DirectSme2CharLM {
     }
 #endif
 
-    static inline void slice_kv_f32(const float * src, int32_t src_len, int32_t H, int32_t hd,
-                                    int32_t start_t, int32_t count_t, std::vector<float> & dst) {
-        dst.resize((size_t)H * count_t * hd);
-        const size_t copy_floats = (size_t)count_t * hd;
-        for (int32_t h = 0; h < H; ++h) {
-            const float * sh = src + ((size_t)h * src_len + start_t) * hd;
-            float * dh = dst.data() + (size_t)h * count_t * hd;
-            std::memcpy(dh, sh, copy_floats * sizeof(float));
+    // Only growth moves old rows. Move heads from the end so each source
+    // survives until copied, even when the old and new ranges overlap.
+    void ensure_kv_capacity(int32_t rows, int32_t keep, int32_t hd) {
+        if (rows <= kv_stride) return;
+        const int32_t stride = ((rows + 15) / 16) * 16;
+        kv_cache.resize(cfg.layers);
+        for (auto & layer : kv_cache) {
+            for (auto * buf : {&layer.k, &layer.v}) {
+                buf->resize((size_t)kv_heads * stride * hd);
+                if (keep > 0) {
+                    for (int32_t h = kv_heads - 1; h > 0; --h) {
+                        std::memmove(buf->data() + (size_t)h * stride * hd,
+                                     buf->data() + (size_t)h * kv_stride * hd,
+                                     (size_t)keep * hd * sizeof(float));
+                    }
+                }
+            }
         }
+        kv_stride = stride;
     }
 
-    static inline void concat_kv_f32(const float * a, int32_t a_len, int32_t a_stride_len,
-                                     const float * b, int32_t b_len, int32_t H, int32_t hd,
-                                     std::vector<float> & dst) {
-        const int32_t tot = a_len + b_len;
-        dst.resize((size_t)H * tot * hd);
-        for (int32_t h = 0; h < H; ++h) {
-            float * dh = dst.data() + (size_t)h * tot * hd;
-            std::memcpy(dh, a + (size_t)h * a_stride_len * hd, (size_t)a_len * hd * sizeof(float));
-            std::memcpy(dh + (size_t)a_len * hd, b + (size_t)h * b_len * hd, (size_t)b_len * hd * sizeof(float));
-        }
-    }
-
-    /// Run all `L` Transformer layers in-place on `x_buf [T, D]` with optional KV cache inputs/outputs.
+    // Forward appends to the cache after 'keep' rows. Exact verification
+    // gathers the prefix and selected DAG rows into private scratch.
     void run_layers(
         const int32_t * ids, const int32_t * pos, int32_t T,
         const float * mask_f32, // [T, T_kv] or nullptr (causal)
-        const std::vector<std::vector<float>> * pK, int32_t P,
-        const std::vector<std::vector<float>> * pV,
-        const std::vector<std::vector<float>> * dK, int32_t R, int32_t d_stride_len,
-        const std::vector<std::vector<float>> * dV,
-        std::vector<std::vector<float>> * out_k,
-        std::vector<std::vector<float>> * out_v
+        int32_t keep = 0, bool update_cache = false,
+        const std::vector<int32_t> * exact_rows = nullptr,
+        int32_t unused_prefix = 0
     ) {
         const int32_t D = cfg.d_model;
         const int32_t H = cfg.heads;
@@ -545,9 +630,12 @@ struct DirectSme2CharLM {
         const int32_t qkv_stride = (H + 2 * KV) * hd;
         const int32_t F_max = max_ffn > 0 ? max_ffn : cfg.ffn;
         const int32_t L = cfg.layers;
-        const int32_t T_kv = P + R + T;
+        const int32_t extra = exact_rows ? (int32_t)exact_rows->size() : 0;
+        const int32_t kv_base = keep + extra;
+        const int32_t T_kv = kv_base + T;
         const float attn_scale = 1.0f / std::sqrt((float)hd);
-        const bool has_kv = (P > 0 || R > 0 || out_k != nullptr);
+        const bool has_kv = update_cache || exact_rows != nullptr;
+        if (update_cache) ensure_kv_capacity(T_kv, keep, hd);
 
         // Ensure scratch capacity
         const size_t td = (size_t)T * D;
@@ -559,14 +647,10 @@ struct DirectSme2CharLM {
         if (hid_buf.size() < (size_t)T * F_max) hid_buf.resize((size_t)T * F_max);
         if (is_swiglu && hid2_buf.size() < (size_t)T * 2 * F_max) hid2_buf.resize((size_t)T * 2 * F_max);
         if (scores_buf.size() < (size_t)H * T * T_kv) scores_buf.resize((size_t)H * T * T_kv);
-        if (has_kv) {
+        if (exact_rows) {
             const size_t kv_sz = (size_t)KV * T_kv * hd;
             if (k_full_buf.size() < kv_sz) k_full_buf.resize(kv_sz);
             if (v_full_buf.size() < kv_sz) v_full_buf.resize(kv_sz);
-        }
-        if (out_k && out_v) {
-            out_k->resize(L);
-            out_v->resize(L);
         }
 
         // Token embedding lookup (direct copy or factorized emb_dim -> d_model projection)
@@ -589,12 +673,12 @@ struct DirectSme2CharLM {
 
         // Pre-index active (finite) mask columns ONCE for all L layers x H heads!
         // DAG & Prefix-Trie attention masks are ~75-85% -INFINITY, so skipping masked cols cuts Softmax work by 5x.
-        std::vector<int32_t> mask_row_off;
-        std::vector<int32_t> mask_col_idx;
-        std::vector<float> mask_col_val;
+        mask_col_idx.clear();
+        mask_col_val.clear();
         bool use_sparse_mask = false;
         if (mask_f32 && T_kv >= 16) {
             mask_row_off.resize((size_t)T + 1, 0);
+            mask_prefix.resize(T);
             mask_col_idx.reserve((size_t)T * T_kv / 3);
             mask_col_val.reserve((size_t)T * T_kv / 3);
             for (int32_t t = 0; t < T; ++t) {
@@ -606,17 +690,26 @@ struct DirectSme2CharLM {
                         mask_col_val.push_back(mv);
                     }
                 }
-                mask_row_off[(size_t)t + 1] = (int32_t)mask_col_idx.size();
+                const int32_t end = (int32_t)mask_col_idx.size();
+                mask_row_off[(size_t)t + 1] = end;
+                const int32_t start = mask_row_off[t];
+                int32_t prefix = 0;
+                while (start + prefix < end && mask_col_idx[start + prefix] == prefix) ++prefix;
+                mask_prefix[t] = prefix;
             }
             use_sparse_mask = (mask_col_idx.size() * 2 <= (size_t)T * (size_t)T_kv);
+            if (use_sparse_mask && sparse_buf.size() < (size_t)H * T_kv) {
+                sparse_buf.resize((size_t)H * T_kv);
+            }
         }
 
         for (int32_t l = 0; l < L; ++l) {
             const auto & blk = blocks[l];
+            const auto & attention = blocks[blk.attention_owner];
 
             // 1. LN1 / RMSNorm1 + QKV
             layernorm_rows(x_buf.data(), T, D, blk.ln1_w.data(), blk.ln1_b.empty() ? nullptr : blk.ln1_b.data(), norm_buf.data());
-            blk.qkv.matmul(norm_buf.data(), (size_t)T, qkv_buf.data(), lhs_scratch);
+            attention.qkv.matmul(norm_buf.data(), (size_t)T, qkv_buf.data(), lhs_scratch);
 
             // 2. NeoX RoPE in-place on Q [H] and K [KV]
             for (int32_t t = 0; t < T; ++t) {
@@ -630,253 +723,205 @@ struct DirectSme2CharLM {
                 }
             }
 
-            // 3. Multi-Head / Grouped-Query Attention: QK^T -> mask + softmax -> PV
-            if (!has_kv) {
-                auto run_kq_h = [&](int32_t h0, int32_t h1) {
-                    for (int32_t h = h0; h < h1; ++h) {
-                        const int32_t kvh = h / kv_group;
-                        const float * Qh = qkv_buf.data() + (size_t)h * hd;
-                        const float * Kh = qkv_buf.data() + D + (size_t)kvh * hd;
-                        float * Sh = scores_buf.data() + (size_t)h * T * T;
-                        mitsume_cpu::cpu_sgemm_nt(T, T, hd, attn_scale, Qh, qkv_stride, Kh, qkv_stride, 0.0f, Sh, T);
+            // Write new KV rows straight into their final destination.
+            const int32_t stride = update_cache ? kv_stride : T_kv;
+            const int32_t kv_dim = KV * hd;
+            float * keys = update_cache ? kv_cache[l].k.data() : k_full_buf.data();
+            float * vals = update_cache ? kv_cache[l].v.data() : v_full_buf.data();
+            if (has_kv) {
+                for (int32_t h = 0; h < KV; ++h) {
+                    float * kh = keys + (size_t)h * stride * hd;
+                    float * vh = vals + (size_t)h * stride * hd;
+                    if (exact_rows) {
+                        const float * ck = kv_cache[l].k.data() + (size_t)h * kv_stride * hd;
+                        const float * cv = kv_cache[l].v.data() + (size_t)h * kv_stride * hd;
+                        std::memcpy(kh, ck, (size_t)keep * hd * sizeof(float));
+                        std::memcpy(vh, cv, (size_t)keep * hd * sizeof(float));
+                        for (int32_t i = 0; i < extra; ++i) {
+                            const size_t src = (size_t)(keep + (*exact_rows)[i]) * hd;
+                            const size_t dst = (size_t)(keep + i) * hd;
+                            std::memcpy(kh + dst, ck + src, (size_t)hd * sizeof(float));
+                            std::memcpy(vh + dst, cv + src, (size_t)hd * sizeof(float));
+                        }
                     }
-                };
-#if !defined(__APPLE__)
-                if ((int64_t)T * T * hd >= 32768) {
-                    mitsume_cpu::parallel_for_range(H, 2, run_kq_h, 1);
-                } else
-#endif
-                {
-                    run_kq_h(0, H);
-                }
-            } else {
-                // Assemble contiguous per-KV-head K_full, V_full [KV, T_kv, hd]
-                if (out_k && out_v) {
-                    (*out_k)[l].resize((size_t)KV * T * hd);
-                    (*out_v)[l].resize((size_t)KV * T * hd);
-                }
-                const size_t kv_cur_off = (size_t)(P + R) * hd;
-                if (P > 0 && pK && pV) {
-                    for (int32_t kvh = 0; kvh < KV; ++kvh) {
-                        std::memcpy(k_full_buf.data() + (size_t)kvh * T_kv * hd, (*pK)[l].data() + (size_t)kvh * P * hd, (size_t)P * hd * sizeof(float));
-                        std::memcpy(v_full_buf.data() + (size_t)kvh * T_kv * hd, (*pV)[l].data() + (size_t)kvh * P * hd, (size_t)P * hd * sizeof(float));
+                    for (int32_t t = 0; t < T; ++t) {
+                        const float * k = qkv_buf.data() + (size_t)t * qkv_stride + D + (size_t)h * hd;
+                        const size_t dst = (size_t)(kv_base + t) * hd;
+                        std::memcpy(kh + dst, k, (size_t)hd * sizeof(float));
+                        std::memcpy(vh + dst, k + kv_dim, (size_t)hd * sizeof(float));
                     }
-                }
-                if (R > 0 && dK && dV) {
-                    for (int32_t kvh = 0; kvh < KV; ++kvh) {
-                        std::memcpy(k_full_buf.data() + ((size_t)kvh * T_kv + P) * hd, (*dK)[l].data() + (size_t)kvh * d_stride_len * hd, (size_t)R * hd * sizeof(float));
-                        std::memcpy(v_full_buf.data() + ((size_t)kvh * T_kv + P) * hd, (*dV)[l].data() + (size_t)kvh * d_stride_len * hd, (size_t)R * hd * sizeof(float));
-                    }
-                }
-                const int32_t kv_dim = KV * hd;
-                for (int32_t t = 0; t < T; ++t) {
-                    const float * krow = qkv_buf.data() + (size_t)t * qkv_stride + D;
-                    const float * vrow = krow + kv_dim;
-                    for (int32_t kvh = 0; kvh < KV; ++kvh) {
-                        float * kh = k_full_buf.data() + (size_t)kvh * T_kv * hd + kv_cur_off + (size_t)t * hd;
-                        float * vh = v_full_buf.data() + (size_t)kvh * T_kv * hd + kv_cur_off + (size_t)t * hd;
-                        std::memcpy(kh, krow + (size_t)kvh * hd, (size_t)hd * sizeof(float));
-                        std::memcpy(vh, vrow + (size_t)kvh * hd, (size_t)hd * sizeof(float));
-                    }
-                }
-                if (out_k && out_v) {
-                    for (int32_t kvh = 0; kvh < KV; ++kvh) {
-                        std::memcpy((*out_k)[l].data() + (size_t)kvh * T * hd,
-                                    k_full_buf.data() + (size_t)kvh * T_kv * hd + kv_cur_off,
-                                    (size_t)T * hd * sizeof(float));
-                        std::memcpy((*out_v)[l].data() + (size_t)kvh * T * hd,
-                                    v_full_buf.data() + (size_t)kvh * T_kv * hd + kv_cur_off,
-                                    (size_t)T * hd * sizeof(float));
-                    }
-                }
-                auto run_kq_kv = [&](int32_t h0, int32_t h1) {
-                    for (int32_t h = h0; h < h1; ++h) {
-                        const int32_t kvh = h / kv_group;
-                        const float * Qh = qkv_buf.data() + (size_t)h * hd;
-                        const float * kh = k_full_buf.data() + (size_t)kvh * T_kv * hd;
-                        float * Sh = scores_buf.data() + (size_t)h * T * T_kv;
-                        mitsume_cpu::cpu_sgemm_nt(T, T_kv, hd, attn_scale, Qh, qkv_stride, kh, hd, 0.0f, Sh, T_kv);
-                    }
-                };
-#if !defined(__APPLE__)
-                if ((int64_t)T * T_kv * hd >= 32768) {
-                    mitsume_cpu::parallel_for_range(H, 2, run_kq_kv, 1);
-                } else
-#endif
-                {
-                    run_kq_kv(0, H);
                 }
             }
 
-            // Mask + Softmax across all H * T rows (sparse CSR path skips ~80% -INFINITY DAG entries!)
-            const int32_t total_rows = H * T;
-            const int32_t kv_base = P + R;
-            if (use_sparse_mask) {
-                const int32_t * off_ptr = mask_row_off.data();
-                const int32_t * col_ptr = mask_col_idx.data();
-                const float * val_ptr = mask_col_val.data();
-                const size_t total_nnz = (size_t)H * mask_col_idx.size();
-                const int32_t min_par = (total_nnz >= 48000) ? 32 : (total_rows + 1);
-                parallel_for_chunks(total_rows, min_par, [&](int32_t r0, int32_t r1) {
-                    static thread_local std::vector<float> tmp_v;
-                    for (int32_t hr = r0; hr < r1; ++hr) {
-                        const int32_t t = hr % T;
-                        const int32_t a0 = off_ptr[t];
-                        const int32_t a1 = off_ptr[t + 1];
-                        const int32_t cnt = a1 - a0;
-                        float * row = scores_buf.data() + (size_t)hr * T_kv;
-                        if (cnt <= 0) {
-                            std::memset(row, 0, (size_t)T_kv * sizeof(float));
-                            continue;
+            // Keep QK, softmax and PV on the same worker, with one barrier
+            // and the same reduction order for each independent head.
+            auto run_attention = [&](int32_t h0, int32_t h1) {
+                for (int32_t h = h0; h < h1; ++h) {
+                    const int32_t kvh = h / kv_group;
+                    const float * q = qkv_buf.data() + (size_t)h * hd;
+                    const float * k = has_kv ? keys + (size_t)kvh * stride * hd
+                                             : qkv_buf.data() + D + (size_t)kvh * hd;
+                    const float * v = has_kv ? vals + (size_t)kvh * stride * hd : k + kv_dim;
+                    const int32_t ld = has_kv ? hd : qkv_stride;
+                    float * scores = scores_buf.data() + (size_t)h * T * T_kv;
+                    mitsume_cpu::cpu_sgemm_nt(T, T_kv, hd, attn_scale, q, qkv_stride, k, ld, 0.0f, scores, T_kv);
+                    if (use_sparse_mask) {
+                        const int32_t * off_ptr = mask_row_off.data();
+                        const int32_t * col_ptr = mask_col_idx.data();
+                        const float * val_ptr = mask_col_val.data();
+                        float * tmp_v = sparse_buf.data() + (size_t)h * T_kv;
+                        for (int32_t t = 0; t < T; ++t) {
+                            float * row = scores + (size_t)t * T_kv;
+                            const int32_t a0 = off_ptr[t];
+                            const int32_t a1 = off_ptr[t + 1];
+                            const int32_t cnt = a1 - a0;
+                            if (cnt <= 0) {
+                                std::memset(row, 0, (size_t)T_kv * sizeof(float));
+                                continue;
+                            }
+                            const int32_t prefix = mask_prefix[t];
+                            float m = add_mask_max(row, val_ptr + a0, tmp_v, prefix);
+                            for (int32_t j = prefix; j < cnt; ++j) {
+                                float x = row[col_ptr[a0 + j]] + val_ptr[a0 + j];
+                                tmp_v[j] = x;
+                                if (x > m) m = x;
+                            }
+                            std::memset(row + prefix, 0, (size_t)(T_kv - prefix) * sizeof(float));
+                            float sum = exp_sub_max_inplace(tmp_v, cnt, m);
+                            if (sum > 0.0f) {
+                                float inv = 1.0f / sum;
+                                for (int32_t j = 0; j < prefix; ++j) row[j] = tmp_v[j] * inv;
+                                for (int32_t j = prefix; j < cnt; ++j) row[col_ptr[a0 + j]] = tmp_v[j] * inv;
+                            } else {
+                                std::memset(row, 0, (size_t)prefix * sizeof(float));
+                            }
                         }
-                        if ((int32_t)tmp_v.size() < cnt) tmp_v.resize((size_t)cnt);
-                        float m = -INFINITY;
-                        for (int32_t k = 0; k < cnt; ++k) {
-                            float v = row[col_ptr[a0 + k]] + val_ptr[a0 + k];
-                            tmp_v[k] = v;
-                            if (v > m) m = v;
-                        }
-                        std::memset(row, 0, (size_t)T_kv * sizeof(float));
-                        float sum = exp_sub_max_inplace(tmp_v.data(), cnt, m);
-                        if (sum > 0.0f) {
-                            float inv = 1.0f / sum;
-                            for (int32_t idx = 0; idx < cnt; ++idx) {
-                                row[col_ptr[a0 + idx]] = tmp_v[idx] * inv;
+                    } else {
+                        for (int32_t t = 0; t < T; ++t) {
+                            float * row = scores + (size_t)t * T_kv;
+                            const int32_t limit = mask_f32 ? T_kv : (kv_base + t + 1);
+                            float m = -INFINITY;
+                            if (mask_f32) {
+                                const float * mrow = mask_f32 + (size_t)t * T_kv;
+                                m = add_mask_max(row, mrow, row, T_kv);
+                            } else {
+                                for (int32_t j = 0; j < limit; ++j) {
+                                    if (row[j] > m) m = row[j];
+                                }
+                            }
+                            if (!std::isfinite(m)) {
+                                std::memset(row, 0, (size_t)T_kv * sizeof(float));
+                                continue;
+                            }
+                            float sum = exp_sub_max_inplace(row, limit, m);
+                            if (limit < T_kv) {
+                                std::memset(row + limit, 0, (size_t)(T_kv - limit) * sizeof(float));
+                            }
+                            if (sum > 0.0f) {
+                                float inv = 1.0f / sum;
+                                for (int32_t j = 0; j < limit; ++j) row[j] *= inv;
                             }
                         }
                     }
-                });
-            } else {
-                const int32_t min_par = ((size_t)total_rows * (size_t)T_kv >= 65536) ? 32 : (total_rows + 1);
-                parallel_for_chunks(total_rows, min_par, [&](int32_t r0, int32_t r1) {
-                    for (int32_t hr = r0; hr < r1; ++hr) {
-                        const int32_t t = hr % T;
-                        float * row = scores_buf.data() + (size_t)hr * T_kv;
-                        const int32_t limit = mask_f32 ? T_kv : (kv_base + t + 1);
-                        float m = -INFINITY;
-                        if (mask_f32) {
-                            const float * mrow = mask_f32 + (size_t)t * T_kv;
-                            for (int32_t j = 0; j < T_kv; ++j) {
-                                float v = row[j] + mrow[j];
-                                row[j] = v;
-                                if (v > m) m = v;
-                            }
-                        } else {
-                            for (int32_t j = 0; j < limit; ++j) {
-                                if (row[j] > m) m = row[j];
-                            }
-                        }
-                        if (!std::isfinite(m)) {
-                            std::memset(row, 0, (size_t)T_kv * sizeof(float));
-                            continue;
-                        }
-                        float sum = exp_sub_max_inplace(row, limit, m);
-                        if (limit < T_kv) {
-                            std::memset(row + limit, 0, (size_t)(T_kv - limit) * sizeof(float));
-                        }
-                        if (sum > 0.0f) {
-                            float inv = 1.0f / sum;
-                            for (int32_t j = 0; j < limit; ++j) row[j] *= inv;
-                        }
-                    }
-                });
-            }
+                    mitsume_cpu::cpu_sgemm_nn(T, hd, T_kv, 1.0f, scores, T_kv, v, ld, 0.0f,
+                                              attn_buf.data() + (size_t)h * hd, D);
+                }
+            };
+#if defined(__APPLE__)
+            // Accelerate manages its own workers. Avoid simultaneous BLAS
+            // calls and the extra GCD barrier between layer projections.
+            constexpr bool parallel_heads = false;
+#else
+            const bool parallel_heads = (int64_t)T * T_kv * hd >= 32768;
+#endif
+            if (parallel_heads) mitsume_cpu::parallel_for_range(H, 2, run_attention, 1);
+            else run_attention(0, H);
 
-            // PV -> attn_buf [T, D] (zero-copy direct head-strided write!)
-            if (!has_kv) {
-                const int32_t v_off = D + KV * hd;
-                auto run_pv_h = [&](int32_t h0, int32_t h1) {
-                    for (int32_t h = h0; h < h1; ++h) {
-                        const int32_t kvh = h / kv_group;
-                        const float * Sh = scores_buf.data() + (size_t)h * T * T;
-                        const float * Vh = qkv_buf.data() + v_off + (size_t)kvh * hd;
-                        mitsume_cpu::cpu_sgemm_nn(T, hd, T, 1.0f, Sh, T, Vh, qkv_stride, 0.0f, attn_buf.data() + (size_t)h * hd, D);
-                    }
-                };
-#if !defined(__APPLE__)
-                if ((int64_t)T * T * hd >= 32768) {
-                    mitsume_cpu::parallel_for_range(H, 2, run_pv_h, 1);
-                } else
-#endif
-                {
-                    run_pv_h(0, H);
-                }
-            } else {
-                auto run_pv_kv = [&](int32_t h0, int32_t h1) {
-                    for (int32_t h = h0; h < h1; ++h) {
-                        const int32_t kvh = h / kv_group;
-                        const float * Sh = scores_buf.data() + (size_t)h * T * T_kv;
-                        const float * Vh = v_full_buf.data() + (size_t)kvh * T_kv * hd;
-                        mitsume_cpu::cpu_sgemm_nn(T, hd, T_kv, 1.0f, Sh, T_kv, Vh, hd, 0.0f, attn_buf.data() + (size_t)h * hd, D);
-                    }
-                };
-#if !defined(__APPLE__)
-                if ((int64_t)T * T_kv * hd >= 32768) {
-                    mitsume_cpu::parallel_for_range(H, 2, run_pv_kv, 1);
-                } else
-#endif
-                {
-                    run_pv_kv(0, H);
-                }
-            }
+            // Once final-layer attention has consumed all prefix K/V, only
+            // the last prefix state and the DAG can reach a score. The
+            // remaining operations are row-wise. Preserve GELU tail handling
+            // for unusual FFN widths that are not SIMD-aligned.
+            const int32_t skip = (l == L - 1 && blk.ffn_dim % 16 == 0) ? unused_prefix : 0;
+            const int32_t rows = T - skip;
+            float * residual = x_buf.data() + (size_t)skip * D;
 
             // 4. Out-proj + fused residual add & LN2 / RMSNorm2!
-            blk.proj.matmul(attn_buf.data(), (size_t)T, tmp_d_buf.data(), lhs_scratch);
+            attention.proj.matmul(attn_buf.data() + (size_t)skip * D, (size_t)rows, tmp_d_buf.data(), lhs_scratch);
             const float * ln2_b_ptr = blk.ln2_b.empty() ? nullptr : blk.ln2_b.data();
-            parallel_for_chunks(T, 256, [&](int32_t t0, int32_t t1) {
+            parallel_for_chunks(rows, 256, [&](int32_t t0, int32_t t1) {
                 if (ln2_b_ptr) {
                     for (int32_t t = t0; t < t1; ++t) {
-                        add_and_layernorm_row_f32(x_buf.data() + (size_t)t * D, tmp_d_buf.data() + (size_t)t * D,
+                        add_and_layernorm_row_f32(residual + (size_t)t * D, tmp_d_buf.data() + (size_t)t * D,
                                                   D, blk.ln2_w.data(), ln2_b_ptr, norm_buf.data() + (size_t)t * D);
                     }
                 } else {
-                    for (int32_t t = t0; t < t1; ++t) {
-                        add_and_rmsnorm_row_f32(x_buf.data() + (size_t)t * D, tmp_d_buf.data() + (size_t)t * D,
-                                                D, blk.ln2_w.data(), norm_buf.data() + (size_t)t * D);
-                    }
+                    const size_t start = (size_t)t0 * D;
+                    rmsnorm_rows<true>(residual + start, tmp_d_buf.data() + start, residual + start,
+                                       t1 - t0, D, blk.ln2_w.data(), norm_buf.data() + start);
                 }
             });
 
             // 5. FFN: SwiGLU (fused gate+up matmul -> silu(g)*u) or standard GELU(erf), then fc2 + residual add
             const int32_t F = blk.ffn_dim;
             if (is_swiglu) {
-                blk.fc1.matmul(norm_buf.data(), (size_t)T, hid2_buf.data(), lhs_scratch);
+                blk.fc1.matmul(norm_buf.data(), (size_t)rows, hid2_buf.data(), lhs_scratch);
                 auto run_swiglu = [&](int32_t t0, int32_t t1) {
                     for (int32_t t = t0; t < t1; ++t) {
                         const float * g = hid2_buf.data() + (size_t)t * (2 * F);
                         const float * u = g + F;
                         float * out = hid_buf.data() + (size_t)t * F;
-                        for (int32_t j = 0; j < F; ++j) {
-                            float gv = g[j];
+#if defined(__x86_64__) || defined(_M_X64)
+                        if (mitsume_cpu::cpu_features().avx2_fma) {
+                            mitsume_cpu::swiglu_row_avx2(g, u, out, F);
+                            continue;
+                        }
+#endif
+                        int32_t j = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+                        // Keep the scalar libm exp for exact rounding. Separate
+                        // it from division so adjacent lanes divide in parallel.
+                        for (; j + 16 <= F; j += 16) {
+                            float denom[16];
+                            for (int k = 0; k < 16; ++k) denom[k] = 1.0f + std::exp(-g[j + k]);
+                            for (int k = 0; k < 16; ++k) out[j + k] = (g[j + k] / denom[k]) * u[j + k];
+                        }
+#endif
+                        for (; j < F; ++j) {
+                            const float gv = g[j];
                             out[j] = (gv / (1.0f + std::exp(-gv))) * u[j];
                         }
                     }
                 };
-                if ((size_t)T * (size_t)F >= 32768) {
-                    parallel_for_chunks(T, 16, run_swiglu);
-                } else {
-                    run_swiglu(0, T);
-                }
+#if defined(__aarch64__) || defined(_M_ARM64)
+                if ((size_t)rows * F >= 8192) mitsume_cpu::parallel_for_range(rows, 2, run_swiglu, 4);
+#elif defined(__x86_64__) || defined(_M_X64)
+                // Even a short exact-trie pass has hundreds of expf calls
+                // per row. Let the existing pool split at row boundaries.
+                if ((size_t)rows * F >= 2048) mitsume_cpu::parallel_for_range(rows, 2, run_swiglu, 1);
+#else
+                if ((size_t)rows * F >= 32768) parallel_for_chunks(rows, 16, run_swiglu);
+#endif
+                else run_swiglu(0, rows);
             } else {
-                blk.fc1.matmul(norm_buf.data(), (size_t)T, hid_buf.data(), lhs_scratch);
-                if ((size_t)T * (size_t)F >= 32768) {
-                    parallel_for_chunks(T, 16, [&](int32_t t0, int32_t t1) {
+                blk.fc1.matmul(norm_buf.data(), (size_t)rows, hid_buf.data(), lhs_scratch);
+                if ((size_t)rows * (size_t)F >= 32768) {
+                    parallel_for_chunks(rows, 16, [&](int32_t t0, int32_t t1) {
                         fast_gelu_erf_f32(hid_buf.data() + (size_t)t0 * F, (size_t)(t1 - t0) * F);
                     });
                 } else {
-                    fast_gelu_erf_f32(hid_buf.data(), (size_t)T * F);
+                    fast_gelu_erf_f32(hid_buf.data(), (size_t)rows * F);
                 }
             }
             if (use_sme2) {
-                blk.fc2.matmul(hid_buf.data(), (size_t)T, tmp_d_buf.data(), lhs_scratch);
+                blk.fc2.matmul(hid_buf.data(), (size_t)rows, tmp_d_buf.data(), lhs_scratch);
 #if defined(__APPLE__)
-                vDSP_vadd(x_buf.data(), 1, tmp_d_buf.data(), 1, x_buf.data(), 1, (vDSP_Length)td);
+                vDSP_vadd(residual, 1, tmp_d_buf.data(), 1, residual, 1, (vDSP_Length)((size_t)rows * D));
 #else
-                for (size_t i = 0; i < td; ++i) x_buf[i] += tmp_d_buf[i];
+                for (size_t i = 0; i < ((size_t)rows * D); ++i) residual[i] += tmp_d_buf[i];
 #endif
             } else {
                 // Fused residual accumulate directly into x_buf (beta=1.0f -> skips tmp_d_buf write & read!)
-                blk.fc2.matmul(hid_buf.data(), (size_t)T, x_buf.data(), lhs_scratch, 1.0f);
+                blk.fc2.matmul(hid_buf.data(), (size_t)rows, residual, lhs_scratch, 1.0f);
             }
         }
     }
@@ -899,13 +944,13 @@ struct DirectSme2CharLM {
             emb_head.matmul(u_states, (size_t)U, logits_buf.data(), lhs_scratch);
         }
 
-        std::vector<float> lse((size_t)U);
-        row_logsumexp_f32(logits_buf.data(), U, out_vocab, out_vocab, lse.data());
+        if (lse_buf.size() < (size_t)U) lse_buf.resize(U);
+        row_logsumexp_f32(logits_buf.data(), U, out_vocab, out_vocab, lse_buf.data());
         for (size_t i = 0; i < n_queries; ++i) {
             int32_t lr = local_rows[i];
             int32_t tok = q_toks[i];
             if (lr >= 0 && lr < U && tok >= 0 && tok < out_vocab) {
-                out_logprobs[i] = logits_buf[(size_t)lr * out_vocab + tok] - lse[lr];
+                out_logprobs[i] = logits_buf[(size_t)lr * out_vocab + tok] - lse_buf[lr];
             } else {
                 out_logprobs[i] = -30.0f;
             }
@@ -932,6 +977,14 @@ struct DirectSme2CharLM {
         }
     }
 
+    // Exclude the trailing SEP so at least the final prefix state is fresh.
+    int32_t reusable_prefix(const int32_t * ids, int32_t count) const {
+        const int32_t limit = std::min(count, (int32_t)cached_prefix_ids.size()) - 1;
+        int32_t n = 0;
+        while (n < limit && cached_prefix_ids[n] == ids[n]) ++n;
+        return n >= 2 ? n : 0;
+    }
+
     int32_t prefill_prefix(const int32_t * prefix_ids, size_t prefix_len) {
         if (!prefix_ids || prefix_len == 0) return -1;
         if (cached_prefix_ids.size() == prefix_len &&
@@ -940,53 +993,15 @@ struct DirectSme2CharLM {
         }
         const int32_t P = (int32_t)prefix_len;
         const int32_t D = cfg.d_model;
-        const int32_t H = cfg.heads;
-        const int32_t hd = D / H;
-        const int32_t L = cfg.layers;
-
-        // Bit-exact incremental prefix KV extension: reuse any matching causal prefix [0..common)
-        // (e.g. when a settled clause is promoted into cachedPrefix, only the newly appended tokens run!).
-        const int32_t P_old = (int32_t)cached_prefix_ids.size();
-        int32_t common = 0;
-        if (P_old >= 2 && !prefix_k.empty()) {
-            const int32_t max_c = std::min(P_old, P) - 1; // exclude trailing SEP so final token is always freshly normed
-            while (common < max_c && cached_prefix_ids[(size_t)common] == prefix_ids[common]) {
-                ++common;
-            }
-        }
-        if (common >= 2) {
-            const int32_t delta = P - common;
-            std::vector<int32_t> pos(delta);
-            for (int32_t i = 0; i < delta; ++i) pos[i] = common + i;
-            std::vector<std::vector<float>> new_k, new_v;
-            run_layers(prefix_ids + common, pos.data(), delta, nullptr,
-                       nullptr, 0, nullptr, &prefix_k, common, P_old, &prefix_v,
-                       &new_k, &new_v);
-            for (int32_t l = 0; l < L; ++l) {
-                std::vector<float> cat_k, cat_v;
-                concat_kv_f32(prefix_k[l].data(), common, P_old, new_k[l].data(), delta, kv_heads, hd, cat_k);
-                concat_kv_f32(prefix_v[l].data(), common, P_old, new_v[l].data(), delta, kv_heads, hd, cat_v);
-                prefix_k[l] = std::move(cat_k);
-                prefix_v[l] = std::move(cat_v);
-            }
-            cached_prefix_ids.assign(prefix_ids, prefix_ids + P);
-            prefix_last.resize(D);
-            layernorm_rows(x_buf.data() + (size_t)(delta - 1) * D, 1, D, norm_w.data(), norm_b.empty() ? nullptr : norm_b.data(), prefix_last.data());
-            cached_dag_len = 0;
-            exact_dag_trie.clear();
-            return 0;
-        }
-
-        std::vector<int32_t> pos(P);
-        for (int32_t i = 0; i < P; ++i) pos[i] = i;
-
-        run_layers(prefix_ids, pos.data(), P, nullptr,
-                   nullptr, 0, nullptr, nullptr, 0, 0, nullptr,
-                   &prefix_k, &prefix_v);
-
+        const int32_t common = reusable_prefix(prefix_ids, P);
+        const int32_t delta = P - common;
+        std::vector<int32_t> pos(delta);
+        for (int32_t i = 0; i < delta; ++i) pos[i] = common + i;
+        run_layers(prefix_ids + common, pos.data(), delta, nullptr, common, true, nullptr, delta - 1);
         cached_prefix_ids.assign(prefix_ids, prefix_ids + P);
         prefix_last.resize(D);
-        layernorm_rows(x_buf.data() + (size_t)(P - 1) * D, 1, D, norm_w.data(), norm_b.empty() ? nullptr : norm_b.data(), prefix_last.data());
+        layernorm_rows(x_buf.data() + (size_t)(delta - 1) * D, 1, D, norm_w.data(),
+                       norm_b.empty() ? nullptr : norm_b.data(), prefix_last.data());
         cached_dag_len = 0;
         exact_dag_trie.clear();
         return 0;
@@ -1005,10 +1020,6 @@ struct DirectSme2CharLM {
         const int32_t M = (int32_t)dag_len;
         const int32_t R = (int32_t)reuse_tokens;
         const int32_t D = cfg.d_model;
-        const int32_t H = cfg.heads;
-        const int32_t hd = D / H;
-        const int32_t L = cfg.layers;
-
         const bool prefix_hit = (cached_prefix_ids.size() == prefix_len &&
                                  std::memcmp(cached_prefix_ids.data(), prefix_ids, prefix_len * sizeof(int32_t)) == 0);
 
@@ -1018,164 +1029,48 @@ struct DirectSme2CharLM {
         }
         const int32_t U = (int32_t)unique_rows.size();
 
-        if (prefix_hit && R == M && cached_dag_len == M) {
-            if (U > 0) {
-                if (u_states_buf.size() < (size_t)U * D) u_states_buf.resize((size_t)U * D);
-                for (int32_t u = 0; u < U; ++u) {
-                    int32_t r = unique_rows[u];
-                    const float * src = (r == 0) ? prefix_last.data() : (dag_norm.data() + (size_t)(r - 1) * D);
-                    std::memcpy(u_states_buf.data() + (size_t)u * D, src, (size_t)D * sizeof(float));
-                }
-                project_and_gather(u_states_buf.data(), U, local_rows, q_toks, n_queries, out_logprobs);
-            }
-            return 0;
-        }
-
-        if (prefix_hit && R >= 2 && R < M && cached_dag_len >= R) {
-            const int32_t tailM = M - R;
-            std::vector<std::vector<float>> new_k, new_v;
-            run_layers(dag_toks + R, dag_pos + R, tailM, mask_f32,
-                       &prefix_k, P, &prefix_v, &dag_k, R, cached_dag_len, &dag_v,
-                       &new_k, &new_v);
-            std::vector<float> new_dag_norm((size_t)M * D);
-            std::memcpy(new_dag_norm.data(), dag_norm.data(), (size_t)R * D * sizeof(float));
-            layernorm_rows(x_buf.data(), tailM, D, norm_w.data(), norm_b.empty() ? nullptr : norm_b.data(), new_dag_norm.data() + (size_t)R * D);
-
-            if (U > 0) {
-                if (u_states_buf.size() < (size_t)U * D) u_states_buf.resize((size_t)U * D);
-                for (int32_t u = 0; u < U; ++u) {
-                    int32_t r = unique_rows[u];
-                    const float * src = (r == 0) ? prefix_last.data() : (new_dag_norm.data() + (size_t)(r - 1) * D);
-                    std::memcpy(u_states_buf.data() + (size_t)u * D, src, (size_t)D * sizeof(float));
-                }
-                project_and_gather(u_states_buf.data(), U, local_rows, q_toks, n_queries, out_logprobs);
-            }
-            for (int32_t l = 0; l < L; ++l) {
-                std::vector<float> cat_k, cat_v;
-                concat_kv_f32(dag_k[l].data(), R, cached_dag_len, new_k[l].data(), tailM, kv_heads, hd, cat_k);
-                concat_kv_f32(dag_v[l].data(), R, cached_dag_len, new_v[l].data(), tailM, kv_heads, hd, cat_v);
-                dag_k[l] = std::move(cat_k);
-                dag_v[l] = std::move(cat_v);
-            }
-            dag_norm = std::move(new_dag_norm);
-            cached_dag_len = M;
-            exact_dag_trie.clear();
-            return 0;
-        }
-
-        if (prefix_hit) {
-            run_layers(dag_toks, dag_pos, M, mask_f32,
-                       &prefix_k, P, &prefix_v, nullptr, 0, 0, nullptr,
-                       &dag_k, &dag_v);
+        if (!(prefix_hit && R == M && cached_dag_len == M)) {
+            const float * b = norm_b.empty() ? nullptr : norm_b.data();
             dag_norm.resize((size_t)M * D);
-            layernorm_rows(x_buf.data(), M, D, norm_w.data(), norm_b.empty() ? nullptr : norm_b.data(), dag_norm.data());
-
-            if (U > 0) {
-                if (u_states_buf.size() < (size_t)U * D) u_states_buf.resize((size_t)U * D);
-                for (int32_t u = 0; u < U; ++u) {
-                    int32_t r = unique_rows[u];
-                    const float * src = (r == 0) ? prefix_last.data() : (dag_norm.data() + (size_t)(r - 1) * D);
-                    std::memcpy(u_states_buf.data() + (size_t)u * D, src, (size_t)D * sizeof(float));
+            if (prefix_hit) {
+                const int32_t reused = (R >= 2 && R < M && cached_dag_len >= R) ? R : 0;
+                run_layers(dag_toks + reused, dag_pos + reused, M - reused, mask_f32, P + reused, true);
+                layernorm_rows(x_buf.data(), M - reused, D, norm_w.data(), b,
+                               dag_norm.data() + (size_t)reused * D);
+                if (reused) {
+                    // Only the suffix mask is available in this case.
+                    exact_dag_trie.clear();
+                } else {
+                    index_exact_dag_nodes(P, dag_toks, dag_pos, M, mask_f32, 0, P + M);
                 }
-                project_and_gather(u_states_buf.data(), U, local_rows, q_toks, n_queries, out_logprobs);
+            } else {
+                const int32_t common = reusable_prefix(prefix_ids, P);
+                const int32_t delta = P - common;
+                const int32_t T = delta + M;
+                std::vector<int32_t> toks(T), pos(T);
+                std::memcpy(toks.data(), prefix_ids + common, (size_t)delta * sizeof(int32_t));
+                std::memcpy(toks.data() + delta, dag_toks, (size_t)M * sizeof(int32_t));
+                for (int32_t p = 0; p < delta; ++p) pos[p] = common + p;
+                std::memcpy(pos.data() + delta, dag_pos, (size_t)M * sizeof(int32_t));
+                const float * mask = mask_f32 ? mask_f32 + (size_t)common * (P + M) : nullptr;
+                run_layers(toks.data(), pos.data(), T, mask, common, true, nullptr, delta - 1);
+                cached_prefix_ids.assign(prefix_ids, prefix_ids + P);
+                prefix_last.resize(D);
+                layernorm_rows(x_buf.data() + (size_t)(delta - 1) * D, 1, D, norm_w.data(), b, prefix_last.data());
+                layernorm_rows(x_buf.data() + (size_t)delta * D, M, D, norm_w.data(), b, dag_norm.data());
+                index_exact_dag_nodes(P, dag_toks, dag_pos, M, mask_f32, P, P + M);
             }
             cached_dag_len = M;
-            index_exact_dag_nodes(P, dag_toks, dag_pos, M, mask_f32, 0, P + M);
-            return 0;
         }
-
-        // Fused uncached (or incrementally extended) Prefix + DAG [P + M]
-        const int32_t T = P + M;
-        std::vector<int32_t> toks(T), pos(T);
-        std::memcpy(toks.data(), prefix_ids, (size_t)P * sizeof(int32_t));
-        std::memcpy(toks.data() + P, dag_toks, (size_t)M * sizeof(int32_t));
-        for (int32_t p = 0; p < P; ++p) pos[p] = p;
-        std::memcpy(pos.data() + P, dag_pos, (size_t)M * sizeof(int32_t));
-
-        // Bit-exact incremental prefix KV reuse when new prefix extends previous cached_prefix_ids
-        // (e.g. settled-clause promotion into cachedPrefix: only runs delta_prefix + DAG instead of P + M!).
-        const int32_t P_old = (int32_t)cached_prefix_ids.size();
-        int32_t common = 0;
-        if (P_old >= 2 && !prefix_k.empty()) {
-            const int32_t max_c = std::min(P_old, P) - 1;
-            while (common < max_c && cached_prefix_ids[(size_t)common] == prefix_ids[common]) {
-                ++common;
-            }
-        }
-
-        if (common >= 2) {
-            const int32_t T_run = T - common;
-            const int32_t P_delta = P - common;
-            run_layers(toks.data() + common, pos.data() + common, T_run, mask_f32 + (size_t)common * T,
-                       nullptr, 0, nullptr, &prefix_k, common, P_old, &prefix_v,
-                       &full_k_scratch, &full_v_scratch);
-
-            prefix_last.resize(D);
-            dag_norm.resize((size_t)M * D);
-            layernorm_rows(x_buf.data() + (size_t)(P_delta - 1) * D, 1, D, norm_w.data(), norm_b.empty() ? nullptr : norm_b.data(), prefix_last.data());
-            layernorm_rows(x_buf.data() + (size_t)P_delta * D, M, D, norm_w.data(), norm_b.empty() ? nullptr : norm_b.data(), dag_norm.data());
-
-            if (U > 0) {
-                if (u_states_buf.size() < (size_t)U * D) u_states_buf.resize((size_t)U * D);
-                for (int32_t u = 0; u < U; ++u) {
-                    int32_t r = unique_rows[u];
-                    const float * src = (r == 0) ? prefix_last.data() : (dag_norm.data() + (size_t)(r - 1) * D);
-                    std::memcpy(u_states_buf.data() + (size_t)u * D, src, (size_t)D * sizeof(float));
-                }
-                project_and_gather(u_states_buf.data(), U, local_rows, q_toks, n_queries, out_logprobs);
-            }
-
-            cached_prefix_ids.assign(prefix_ids, prefix_ids + P);
-            dag_k.resize(L);
-            dag_v.resize(L);
-            for (int32_t l = 0; l < L; ++l) {
-                std::vector<float> new_pk, new_pv, cat_pk, cat_pv;
-                slice_kv_f32(full_k_scratch[l].data(), T_run, kv_heads, hd, 0, P_delta, new_pk);
-                slice_kv_f32(full_v_scratch[l].data(), T_run, kv_heads, hd, 0, P_delta, new_pv);
-                concat_kv_f32(prefix_k[l].data(), common, P_old, new_pk.data(), P_delta, kv_heads, hd, cat_pk);
-                concat_kv_f32(prefix_v[l].data(), common, P_old, new_pv.data(), P_delta, kv_heads, hd, cat_pv);
-                prefix_k[l] = std::move(cat_pk);
-                prefix_v[l] = std::move(cat_pv);
-                slice_kv_f32(full_k_scratch[l].data(), T_run, kv_heads, hd, P_delta, M, dag_k[l]);
-                slice_kv_f32(full_v_scratch[l].data(), T_run, kv_heads, hd, P_delta, M, dag_v[l]);
-            }
-            cached_dag_len = M;
-            index_exact_dag_nodes(P, dag_toks, dag_pos, M, mask_f32, P, T);
-            return 0;
-        }
-
-        run_layers(toks.data(), pos.data(), T, mask_f32,
-                   nullptr, 0, nullptr, nullptr, 0, 0, nullptr,
-                   &full_k_scratch, &full_v_scratch);
-
-        prefix_last.resize(D);
-        dag_norm.resize((size_t)M * D);
-        layernorm_rows(x_buf.data() + (size_t)(P - 1) * D, 1, D, norm_w.data(), norm_b.empty() ? nullptr : norm_b.data(), prefix_last.data());
-        layernorm_rows(x_buf.data() + (size_t)P * D, M, D, norm_w.data(), norm_b.empty() ? nullptr : norm_b.data(), dag_norm.data());
-
         if (U > 0) {
             if (u_states_buf.size() < (size_t)U * D) u_states_buf.resize((size_t)U * D);
             for (int32_t u = 0; u < U; ++u) {
-                int32_t r = unique_rows[u];
+                const int32_t r = unique_rows[u];
                 const float * src = (r == 0) ? prefix_last.data() : (dag_norm.data() + (size_t)(r - 1) * D);
                 std::memcpy(u_states_buf.data() + (size_t)u * D, src, (size_t)D * sizeof(float));
             }
             project_and_gather(u_states_buf.data(), U, local_rows, q_toks, n_queries, out_logprobs);
         }
-
-        cached_prefix_ids.assign(prefix_ids, prefix_ids + P);
-        prefix_k.resize(L);
-        prefix_v.resize(L);
-        dag_k.resize(L);
-        dag_v.resize(L);
-        for (int32_t l = 0; l < L; ++l) {
-            slice_kv_f32(full_k_scratch[l].data(), T, kv_heads, hd, 0, P, prefix_k[l]);
-            slice_kv_f32(full_v_scratch[l].data(), T, kv_heads, hd, 0, P, prefix_v[l]);
-            slice_kv_f32(full_k_scratch[l].data(), T, kv_heads, hd, P, M, dag_k[l]);
-            slice_kv_f32(full_v_scratch[l].data(), T, kv_heads, hd, P, M, dag_v[l]);
-        }
-        cached_dag_len = M;
-        index_exact_dag_nodes(P, dag_toks, dag_pos, M, mask_f32, P, T);
         return 0;
     }
 
@@ -1194,9 +1089,7 @@ struct DirectSme2CharLM {
         dedup_rows(T, q_rows, n_queries, unique_rows, local_rows);
         const int32_t U = (int32_t)unique_rows.size();
 
-        run_layers(toks, pos, T, mask_f32,
-                   nullptr, 0, nullptr, nullptr, 0, 0, nullptr,
-                   nullptr, nullptr);
+        run_layers(toks, pos, T, mask_f32);
         if (u_states_buf.size() < (size_t)U * D) u_states_buf.resize((size_t)U * D);
         for (int32_t u = 0; u < U; ++u) {
             std::memcpy(u_states_buf.data() + (size_t)u * D, x_buf.data() + (size_t)unique_rows[u] * D, (size_t)D * sizeof(float));
@@ -1220,9 +1113,6 @@ struct DirectSme2CharLM {
         const int32_t N = (int32_t)n_cands;
         const int32_t C = (int32_t)max_c;
         const int32_t D = cfg.d_model;
-        const int32_t H = cfg.heads;
-        const int32_t hd = D / H;
-        const int32_t L = cfg.layers;
 
         std::vector<int32_t> trie_toks, trie_pos, trie_parent, trie_dag_idx;
         trie_toks.reserve((size_t)N * C);
@@ -1314,27 +1204,6 @@ struct DirectSme2CharLM {
         const int32_t M_new = (int32_t)new_toks.size();
 
         if (M_new > 0) {
-            std::vector<std::vector<float>> reused_k, reused_v;
-            if (R_ex > 0) {
-                reused_k.resize(L);
-                reused_v.resize(L);
-                for (int32_t l = 0; l < L; ++l) {
-                    reused_k[l].resize((size_t)kv_heads * R_ex * hd);
-                    reused_v[l].resize((size_t)kv_heads * R_ex * hd);
-                    for (int32_t kvh = 0; kvh < kv_heads; ++kvh) {
-                        const float * dk_h = dag_k[l].data() + (size_t)kvh * cached_dag_len * hd;
-                        const float * dv_h = dag_v[l].data() + (size_t)kvh * cached_dag_len * hd;
-                        float * rk_h = reused_k[l].data() + (size_t)kvh * R_ex * hd;
-                        float * rv_h = reused_v[l].data() + (size_t)kvh * R_ex * hd;
-                        for (int32_t ri = 0; ri < R_ex; ++ri) {
-                            int32_t d_idx = reused_dag_ids[ri];
-                            std::memcpy(rk_h + (size_t)ri * hd, dk_h + (size_t)d_idx * hd, (size_t)hd * sizeof(float));
-                            std::memcpy(rv_h + (size_t)ri * hd, dv_h + (size_t)d_idx * hd, (size_t)hd * sizeof(float));
-                        }
-                    }
-                }
-            }
-
             const int32_t cols = P + R_ex + M_new;
             std::vector<float> mask((size_t)M_new * cols, -INFINITY);
             for (int32_t ni = 0; ni < M_new; ++ni) {
@@ -1350,11 +1219,7 @@ struct DirectSme2CharLM {
                     cur = trie_parent[cur];
                 }
             }
-            run_layers(new_toks.data(), new_pos.data(), M_new, mask.data(),
-                       &prefix_k, P, &prefix_v,
-                       R_ex > 0 ? &reused_k : nullptr, R_ex, R_ex,
-                       R_ex > 0 ? &reused_v : nullptr,
-                       nullptr, nullptr);
+            run_layers(new_toks.data(), new_pos.data(), M_new, mask.data(), P, false, &reused_dag_ids);
         }
         if (u_states_buf.size() < (size_t)U * D) u_states_buf.resize((size_t)U * D);
         for (int32_t u = 0; u < U; ++u) {
@@ -1462,9 +1327,7 @@ struct DirectSme2CharLM {
             }
         }
 
-        run_layers(trie_toks.data(), trie_pos.data(), M, mask.data(),
-                   nullptr, 0, nullptr, nullptr, 0, 0, nullptr,
-                   nullptr, nullptr);
+        run_layers(trie_toks.data(), trie_pos.data(), M, mask.data());
         if (u_states_buf.size() < (size_t)U * D) u_states_buf.resize((size_t)U * D);
         for (int32_t u = 0; u < U; ++u) {
             std::memcpy(u_states_buf.data() + (size_t)u * D, x_buf.data() + (size_t)unique_rows[u] * D, (size_t)D * sizeof(float));

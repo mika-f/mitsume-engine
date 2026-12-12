@@ -4,20 +4,8 @@
 //! The backend runs in two calls (`Backend::pruner_lower`, `pruner_upper`); between them the engine computes
 //! exact forward-backward marginals (`marginals`) and spreads them across reading positions (`coverage`).
 
+use crate::kbest::{dot, grouped_rows, transition_max};
 use crate::math::{exp_neg_inplace, sgemm_nt_scale};
-
-/// Dot product with 8 independent partial sums (SIMD-friendly; kbest.rs has the same).
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    let mut acc = [0f32; 8];
-    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
-    let tail: f32 = ca.remainder().iter().zip(cb.remainder()).map(|(x, y)| x * y).sum();
-    for (x, y) in ca.zip(cb) {
-        for k in 0..8 {
-            acc[k] += x[k] * y[k];
-        }
-    }
-    acc.iter().sum::<f32>() + tail
-}
 
 /// The CRF's edge marginals over a lattice with positions 0..=n: the probability that a path drawn from the CRF uses
 /// each edge (edges on no path from 0 to n get 0; the tests check it against the plain forward-backward), computed with each
@@ -82,17 +70,9 @@ pub fn marginals_with_temp(phi: &[f32], lp: &[f32], rp: &[f32], rank: usize, bos
         }
         let dst = &mut w_buf[w_offsets[i]..w_offsets[i] + ni * no];
         if ni * no >= 64 && rank > 0 {
-            a_pack.clear();
-            a_pack.reserve(ni * rank);
-            for &p in inc {
-                a_pack.extend_from_slice(&lp[p as usize * rank..(p as usize + 1) * rank]);
-            }
-            b_pack.clear();
-            b_pack.reserve(no * rank);
-            for &o in out {
-                b_pack.extend_from_slice(&rp[o as usize * rank..(o as usize + 1) * rank]);
-            }
-            sgemm_nt_scale(ni, no, rank, scale_f32, &a_pack, &b_pack, dst);
+            let a = grouped_rows(lp, inc, rank, &mut a_pack);
+            let b = grouped_rows(rp, out, rank, &mut b_pack);
+            sgemm_nt_scale(ni, no, rank, scale_f32, a, b, dst);
         } else {
             for (a, &p) in inc.iter().enumerate() {
                 let left = &lp[p as usize * rank..(p as usize + 1) * rank];
@@ -102,12 +82,7 @@ pub fn marginals_with_temp(phi: &[f32], lp: &[f32], rp: &[f32], rank: usize, bos
                 }
             }
         }
-        let mut max = f32::NEG_INFINITY;
-        for &v in dst.iter() {
-            if v > max {
-                max = v;
-            }
-        }
+        let max = transition_max(dst);
         shift[i] = max as f64;
         for v in dst.iter_mut() {
             *v -= max;

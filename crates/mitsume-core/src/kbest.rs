@@ -69,6 +69,46 @@ pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     acc.iter().sum::<f32>() + tail
 }
 
+/// Independent lanes let the compiler vectorize the max without reassociating any
+/// sums. As in the scalar scan, ignore NaNs and keep the first zero on a tie.
+pub(crate) fn transition_max(values: &[f32]) -> f32 {
+    let mut lanes = [f32::NEG_INFINITY; 8];
+    let mut chunks = values.chunks_exact(8);
+    for row in &mut chunks {
+        for j in 0..8 {
+            if row[j] > lanes[j] {
+                lanes[j] = row[j];
+            }
+        }
+    }
+    let mut best = f32::NEG_INFINITY;
+    for &v in lanes.iter().chain(chunks.remainder()) {
+        if v > best {
+            best = v;
+        }
+    }
+    if best == 0.0 {
+        return *values.iter().find(|&&v| v == 0.0).unwrap();
+    }
+    best
+}
+
+/// Counting sort preserves increasing edge indices within each nonempty group.
+/// Pass contiguous rows directly to GEMM, packing only the scattered groups.
+pub(crate) fn grouped_rows<'a>(data: &'a [f32], group: &[u32], rank: usize, buf: &'a mut Vec<f32>) -> &'a [f32] {
+    let first = group[0] as usize;
+    if group[group.len() - 1] as usize == first + group.len() - 1 {
+        return &data[first * rank..(first + group.len()) * rank];
+    }
+    buf.clear();
+    buf.reserve(group.len() * rank);
+    for &e in group {
+        let start = e as usize * rank;
+        buf.extend_from_slice(&data[start..start + rank]);
+    }
+    buf
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn kbest_paths(phi: &[f32], lp: &[f32], rp: &[f32], rank: usize, bos: &[f32], eos: &[f32], starts: &[u16],
                    ends: &[u16], n: usize, beam: usize) -> Vec<(f32, Vec<u32>)> {
@@ -208,17 +248,9 @@ impl Transitions {
                 }
                 let count = m * n_out;
                 if count >= 64 && rank > 0 {
-                    a_buf.clear();
-                    a_buf.reserve(m * rank);
-                    for &p in inc {
-                        a_buf.extend_from_slice(&lattice.lp[lattice.row(p as usize)]);
-                    }
-                    b_buf.clear();
-                    b_buf.reserve(n_out * rank);
-                    for &o in outs_at {
-                        b_buf.extend_from_slice(&lattice.rp[lattice.row(o as usize)]);
-                    }
-                    sgemm_nt_scale(m, n_out, rank, scale, &a_buf, &b_buf, &mut out[k..k + count]);
+                    let a = grouped_rows(lattice.lp, inc, rank, &mut a_buf);
+                    let b = grouped_rows(lattice.rp, outs_at, rank, &mut b_buf);
+                    sgemm_nt_scale(m, n_out, rank, scale, a, b, &mut out[k..k + count]);
                     k += count;
                     continue;
                 }
@@ -235,8 +267,13 @@ impl Transitions {
         let parallel_threshold = usize::MAX; // AMX cblas_sgemm on 1 thread beats pthread spawn overhead
         #[cfg(not(target_os = "macos"))]
         let parallel_threshold = Self::PARALLEL_PAIRS;
-        let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).min(Self::THREADS);
-        if total < parallel_threshold || threads < 2 {
+        // On Linux, even asking for the cgroup CPU quota can require file I/O.
+        let threads = if total < parallel_threshold {
+            1
+        } else {
+            std::thread::available_parallelism().map_or(1, |t| t.get()).min(Self::THREADS)
+        };
+        if threads < 2 {
             fill(0..n + 1, &mut values);
         } else {
             // positions in `threads` runs of about as many pairs each
@@ -492,11 +529,18 @@ impl Search {
     /// Exact CRF edge marginals for temperature `temp` reusing this search's precomputed transition table
     /// (`self.table` — zero redundant `dot(lp, rp)` computations!).
     pub fn marginals_with_temp(&self, lattice: &Potentials, span: &Span, temp: f32) -> Vec<f32> {
-        let mut w_buf = Vec::new();
-        self.marginals_with_temp_buf(lattice, span, temp, &mut w_buf)
+        let mut w_buf = vec![0.0; self.table.values.len()];
+        self.marginals_with_temp_buf(lattice, span, temp, &mut w_buf, &self.transition_maxima())
     }
 
-    fn marginals_with_temp_buf(&self, lattice: &Potentials, span: &Span, temp: f32, w_buf: &mut Vec<f32>) -> Vec<f32> {
+    fn transition_maxima(&self) -> Vec<f32> {
+        self.table.offsets.windows(2).map(|w| {
+            if w[0] == w[1] { f32::NEG_INFINITY } else { transition_max(&self.table.values[w[0]..w[1]]) }
+        }).collect()
+    }
+
+    fn marginals_with_temp_buf(&self, lattice: &Potentials, span: &Span, temp: f32,
+                               w_buf: &mut [f32], maxima: &[f32]) -> Vec<f32> {
         let pass = &self.pass;
         let (begin, n) = (span.range.start, span.range.end);
         let edges = lattice.phi.len();
@@ -505,9 +549,6 @@ impl Search {
         let scale = lattice.scale() as f64 * inv_t;
 
         // Flat contiguous exp(T / temp - shift) buffer across all inner positions (1 allocation + Accelerate vvexpf).
-        let total_t = self.table.values.len();
-        w_buf.clear();
-        w_buf.resize(total_t, 0.0);
         let mut shift = vec![0f64; n + 1];
         for i in (begin + 1)..n {
             let off0 = self.table.offsets[i];
@@ -516,13 +557,7 @@ impl Search {
                 continue;
             }
             let t = &self.table.values[off0..off1];
-            let mut max_raw = f32::NEG_INFINITY;
-            for &v in t {
-                if v > max_raw {
-                    max_raw = v;
-                }
-            }
-            let max = max_raw * inv_t_f32;
+            let max = maxima[i] * inv_t_f32;
             shift[i] = max as f64;
             let dst = &mut w_buf[off0..off1];
             for (d, &v) in dst.iter_mut().zip(t) {
@@ -614,12 +649,13 @@ impl Search {
 
     /// Dual-temperature exact CRF marginals (`T_prune`, `T_attn`) sharing this search's precomputed transitions.
     pub fn dual_marginals(&self, lattice: &Potentials, span: &Span, temp_a: f32, temp_b: f32) -> (Vec<f32>, Vec<f32>) {
-        let mut w_buf = Vec::with_capacity(self.table.values.len());
-        let ma = self.marginals_with_temp_buf(lattice, span, temp_a, &mut w_buf);
+        let mut w_buf = vec![0.0; self.table.values.len()];
+        let maxima = self.transition_maxima();
+        let ma = self.marginals_with_temp_buf(lattice, span, temp_a, &mut w_buf, &maxima);
         let mb = if (temp_a - temp_b).abs() < 1e-4 {
             ma.clone()
         } else {
-            self.marginals_with_temp_buf(lattice, span, temp_b, &mut w_buf)
+            self.marginals_with_temp_buf(lattice, span, temp_b, &mut w_buf, &maxima)
         };
         (ma, mb)
     }

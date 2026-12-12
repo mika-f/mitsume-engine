@@ -12,7 +12,8 @@ struct LMBlockW {
     ggml_tensor * ln2_b = nullptr;
     ggml_tensor * qkv_w = nullptr;     // [D, (H + 2*KV)*hd]
     ggml_tensor * proj_w = nullptr;    // [D, D]
-    ggml_tensor * fc_gate_w = nullptr; // [D, FFN] (non-null for SwiGLU)
+    ggml_tensor * fc_gate_up_w = nullptr; // [D, 2*FFN] stacked gate and up on Metal
+    ggml_tensor * fc_gate_w = nullptr; // [D, FFN] separate SwiGLU gate
     ggml_tensor * fc1_w = nullptr;     // [D, FFN] (fc_up for SwiGLU)
     ggml_tensor * fc2_w = nullptr;     // [FFN, D] (fc_down for SwiGLU)
 };
@@ -24,6 +25,24 @@ struct MgCharLM {
     BackendRunner runner;
     std::unique_ptr<DirectSme2CharLM> direct_sme2;
     bool pin_attn_cpu = false;
+
+    // Topology is fixed for each builder within one LM; dimensions vary.
+    // A DAG without an output projection always takes a fresh allocation plan.
+    enum class Plan { Dynamic, Project, Prefill, Incremental, PrefixHit, Full, Reverse, ExactForward };
+    Plan previous_plan = Plan::Dynamic;
+    void alloc_graph(ggml_cgraph * gf, Plan plan) {
+        runner.alloc_graph(gf, plan != Plan::Dynamic && previous_plan == plan);
+        previous_plan = plan;
+    }
+
+    // Only after compute_graph has synchronized. In the pinned ggml, Metal's
+    // shared buffer (MTL0) reports is_host=false too. Private buffers have
+    // virtual addresses, so only allow the known shared type on device 0.
+    bool readable(const ggml_tensor * t) const {
+        return runner.is_cpu || (runner.is_metal && t->buffer &&
+            std::strcmp(ggml_backend_buffer_name(t->buffer), "MTL0") == 0);
+    }
+
     ggml_type kv_type = GGML_TYPE_F16;
     size_t kv_elem_bytes = sizeof(ggml_fp16_t);
     ggml_context * weight_ctx = nullptr;
@@ -65,6 +84,8 @@ struct MgCharLM {
 };
 
 namespace {
+
+using Plan = MgCharLM::Plan;
 
 /// Deduplicate `q_rows[0..n_queries]` into `unique_rows[0..U]` and `local_rows[0..n_queries]`.
 void dedup_query_rows(
@@ -108,7 +129,7 @@ void gather_logprobs_from_tensor(
     const std::vector<int32_t> & local_rows, const int32_t * q_toks, size_t n_queries,
     float * out_logprobs
 ) {
-    if (lm->runner.is_cpu) {
+    if (lm->readable(out_tensor)) {
         gather_logprobs_from_logits((const float *)out_tensor->data, U, lm->emb_rows, lm->cfg.output_vocab_size,
                                     local_rows, q_toks, n_queries, out_logprobs);
     } else {
@@ -127,7 +148,7 @@ ggml_tensor * run_lm_block(
     const LMBlockW & b,
     int32_t heads,
     int32_t kv_heads,
-    bool is_cpu,
+    const BackendRunner & runner,
     ggml_type kv_type,
     BackendRunner * pin_runner,
     ggml_tensor * pos_i32,    // [T_q]
@@ -144,29 +165,42 @@ ggml_tensor * run_lm_block(
     const int64_t B = x->ne[2];
     const int64_t hd = D / heads;
     const int64_t kv_dim = (int64_t)kv_heads * hd;
-    const bool gpu_f32 = !is_cpu;
+    const bool gpu_f32 = !runner.is_cpu;
+    // Metal's NeoX RoPE, matmul and F32->F16 copy kernels all index the
+    // outer dimensions using byte strides. The Q/K/V slices are disjoint.
+    const bool strided = runner.is_metal && hd >= 32 && hd % 4 == 0;
+    const auto pack_if_needed = [&](ggml_tensor * t) { return strided ? t : ggml_cont(ctx, t); };
 
     ggml_tensor * h = layer_norm(ctx, x, b.ln1_w, b.ln1_b);
     ggml_tensor * qkv = linear(ctx, h, b.qkv_w, nullptr, gpu_f32); // [(H+2*KV)*hd, T, B]
     const size_t nb1 = qkv->nb[1];
     const size_t nb2 = qkv->nb[2];
 
-    ggml_tensor * q = ggml_view_4d(ctx, qkv, hd, heads, T, B, hd * sizeof(float), nb1, nb2, 0);
-    ggml_tensor * k = ggml_view_4d(ctx, qkv, hd, kv_heads, T, B, hd * sizeof(float), nb1, nb2, (size_t)D * sizeof(float));
-    ggml_tensor * v = ggml_view_4d(ctx, qkv, hd, kv_heads, T, B, hd * sizeof(float), nb1, nb2, (size_t)(D + kv_dim) * sizeof(float));
+    const auto rope = [&](ggml_tensor * t) {
+        return ggml_rope_ext_inplace(ctx, t, pos_i32, nullptr, (int)hd, GGML_ROPE_TYPE_NEOX,
+                                     0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    };
 
-    // Exact NeoX RoPE (non-traditional split-half, matching PyTorch/MLX CharLM)
-    q = ggml_rope_ext_inplace(ctx, ggml_cont(ctx, q), pos_i32, nullptr, (int)hd, GGML_ROPE_TYPE_NEOX,
-                              0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-    k = ggml_rope_ext_inplace(ctx, ggml_cont(ctx, k), pos_i32, nullptr, (int)hd, GGML_ROPE_TYPE_NEOX,
-                              0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    // The Q and K heads use the same positions and rotation. Rotate all of
+    // them in one strided dispatch on Metal, leaving V entirely untouched.
+    ggml_tensor * qk = qkv;
+    if (strided) {
+        qk = rope(ggml_view_4d(ctx, qkv, hd, heads + kv_heads, T, B, hd * sizeof(float), nb1, nb2, 0));
+    }
+    ggml_tensor * q = ggml_view_4d(ctx, qk, hd, heads, T, B, hd * sizeof(float), nb1, nb2, 0);
+    ggml_tensor * k = ggml_view_4d(ctx, qk, hd, kv_heads, T, B, hd * sizeof(float), nb1, nb2, (size_t)D * sizeof(float));
+    ggml_tensor * v = ggml_view_4d(ctx, qkv, hd, kv_heads, T, B, hd * sizeof(float), nb1, nb2, (size_t)(D + kv_dim) * sizeof(float));
+    if (!strided) {
+        q = rope(ggml_cont(ctx, q));
+        k = rope(ggml_cont(ctx, k));
+    }
 
     const bool has_kv_cache = (pK != nullptr || dK != nullptr || out_k != nullptr);
     const bool cast_kv_f16 = has_kv_cache && (kv_type == GGML_TYPE_F16);
 
     // Permute q, k to [hd, T, H/KV, B]
-    q = ggml_cont(ctx, ggml_permute(ctx, q, 0, 2, 1, 3));
-    k = ggml_cont(ctx, ggml_permute(ctx, k, 0, 2, 1, 3));
+    q = pack_if_needed(ggml_permute(ctx, q, 0, 2, 1, 3));
+    k = pack_if_needed(ggml_permute(ctx, k, 0, 2, 1, 3));
 
     ggml_tensor * k_cur = cast_kv_f16 ? ggml_cast(ctx, k, GGML_TYPE_F16) : k;
     if (out_k) *out_k = k_cur;
@@ -176,7 +210,7 @@ ggml_tensor * run_lm_block(
     if (!has_kv_cache) {
         v_t = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3));
     } else {
-        v = ggml_cont(ctx, ggml_permute(ctx, v, 0, 2, 1, 3));
+        v = pack_if_needed(ggml_permute(ctx, v, 0, 2, 1, 3));
         ggml_tensor * v_cur = cast_kv_f16 ? ggml_cast(ctx, v, GGML_TYPE_F16) : v;
         if (out_v) *out_v = v_cur;
 
@@ -209,9 +243,20 @@ ggml_tensor * run_lm_block(
 
     x = ggml_add(ctx, x, linear(ctx, kqv, b.proj_w, nullptr, gpu_f32));
     ggml_tensor * h2 = layer_norm(ctx, x, b.ln2_w, b.ln2_b);
-    ggml_tensor * hid = b.fc_gate_w
-        ? ggml_mul(ctx, ggml_silu(ctx, linear(ctx, h2, b.fc_gate_w, nullptr, gpu_f32)), linear(ctx, h2, b.fc1_w, nullptr, gpu_f32))
-        : ggml_gelu_erf(ctx, linear(ctx, h2, b.fc1_w, nullptr, gpu_f32));
+    ggml_tensor * hid;
+    if (b.fc_gate_up_w) {
+        auto * gu = linear(ctx, h2, b.fc_gate_up_w, nullptr, gpu_f32);
+        const int64_t F = gu->ne[0] / 2;
+        auto * gate = ggml_view_3d(ctx, gu, F, T, B, gu->nb[1], gu->nb[2], 0);
+        auto * up = ggml_view_3d(ctx, gu, F, T, B, gu->nb[1], gu->nb[2], (size_t)F * sizeof(float));
+        // Keep the intermediate rounding: Metal's fused swiglu rounds differently.
+        hid = ggml_mul(ctx, ggml_silu(ctx, gate), up);
+    } else if (b.fc_gate_w) {
+        hid = ggml_mul(ctx, ggml_silu(ctx, linear(ctx, h2, b.fc_gate_w, nullptr, gpu_f32)),
+                       linear(ctx, h2, b.fc1_w, nullptr, gpu_f32));
+    } else {
+        hid = ggml_gelu_erf(ctx, linear(ctx, h2, b.fc1_w, nullptr, gpu_f32));
+    }
     ggml_tensor * ffn = linear(ctx, hid, b.fc2_w, nullptr, gpu_f32);
     return ggml_add(ctx, x, ffn);
 }
@@ -257,7 +302,7 @@ void project_and_gather_host(
     ggml_tensor * logits = project_vocab(ctx, lm, t_u); // [emb_rows, U]
     ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, logits);
-    lm->runner.alloc_graph(gf);
+    lm->alloc_graph(gf, Plan::Project);
     ggml_backend_tensor_set(t_u, u_states.data(), 0, u_states.size() * sizeof(float));
     lm->runner.compute_graph(gf);
 
@@ -266,27 +311,26 @@ void project_and_gather_host(
 }
 
 /// Slice `[hd, len, H]` from `[hd, total_T, H]` raw byte buffer (offset along dim 1).
-std::vector<uint8_t> slice_kv_raw(const uint8_t * full, int32_t hd, int32_t total_T, int32_t H,
+void slice_kv_raw(std::vector<uint8_t> & out, const uint8_t * full, int32_t hd, int32_t total_T, int32_t H,
                                   int32_t start_t, int32_t count_t, size_t elem_bytes) {
     const size_t row_bytes = (size_t)hd * elem_bytes;
-    std::vector<uint8_t> out((size_t)H * count_t * row_bytes);
+    out.resize((size_t)H * count_t * row_bytes);
     for (int32_t h = 0; h < H; ++h) {
         const uint8_t * src = full + ((size_t)h * total_T + start_t) * row_bytes;
         uint8_t * dst = out.data() + (size_t)h * count_t * row_bytes;
         std::memcpy(dst, src, (size_t)count_t * row_bytes);
     }
-    return out;
 }
 
 /// Concatenate `[hd, a_T, H]` and `[hd, b_T, H]` along dim 1.
-std::vector<uint8_t> concat_kv_raw(const uint8_t * a, int32_t a_T,
+std::vector<uint8_t> concat_kv_raw(const uint8_t * a, int32_t stride_a, int32_t a_T,
                                    const uint8_t * b, int32_t b_T,
                                    int32_t hd, int32_t H, size_t elem_bytes) {
     const size_t row_bytes = (size_t)hd * elem_bytes;
     std::vector<uint8_t> out((size_t)H * (a_T + b_T) * row_bytes);
     for (int32_t h = 0; h < H; ++h) {
         uint8_t * dst = out.data() + (size_t)h * (a_T + b_T) * row_bytes;
-        std::memcpy(dst, a + (size_t)h * a_T * row_bytes, (size_t)a_T * row_bytes);
+        std::memcpy(dst, a + (size_t)h * stride_a * row_bytes, (size_t)a_T * row_bytes);
         std::memcpy(dst + (size_t)a_T * row_bytes, b + (size_t)h * b_T * row_bytes, (size_t)b_T * row_bytes);
     }
     return out;
@@ -452,15 +496,24 @@ MgCharLM * mg_charlm_create(const MgCharLMConfig * cfg, const MgTensorView * ten
         }
         blk.qkv_w = new_2d_matmul_w(q_d, D, (int64_t)qkv_out);
         blk.proj_w = new_2d_matmul_w(q_d, D, D);
-        if (lm->is_swiglu) {
-            blk.fc_gate_w = new_2d_matmul_w(q_d, D, F);
-            uploads.emplace_back(blk.fc_gate_w, std::move(w_fc_gate));
+        // Preserve full 64-row MM tiles and the same few-row MMA split-K
+        // schedule (both F and 2F are >64 and <2048, so nt=1 and nsg is unchanged).
+        if (lm->runner.is_metal && lm->is_swiglu && q_d == GGML_TYPE_F16 &&
+            D == 512 && F > 64 && F < 1024 && F % 64 == 0) {
+            blk.fc_gate_up_w = new_2d_matmul_w(q_d, D, 2 * F);
+            w_fc_gate.insert(w_fc_gate.end(), w_fc1.begin(), w_fc1.end());
+            uploads.emplace_back(blk.fc_gate_up_w, std::move(w_fc_gate));
+        } else {
+            if (lm->is_swiglu) {
+                blk.fc_gate_w = new_2d_matmul_w(q_d, D, F);
+                uploads.emplace_back(blk.fc_gate_w, std::move(w_fc_gate));
+            }
+            blk.fc1_w = new_2d_matmul_w(q_d, D, F);
+            uploads.emplace_back(blk.fc1_w, std::move(w_fc1));
         }
-        blk.fc1_w = new_2d_matmul_w(q_d, D, F);
         blk.fc2_w = new_2d_matmul_w(q_ffn_layer, F, D);
         uploads.emplace_back(blk.qkv_w, std::move(w_qkv));
         uploads.emplace_back(blk.proj_w, std::move(w_proj));
-        uploads.emplace_back(blk.fc1_w, std::move(w_fc1));
         uploads.emplace_back(blk.fc2_w, std::move(w_fc2));
     }
 
@@ -538,7 +591,7 @@ int32_t mg_charlm_prefill_prefix(MgCharLM * lm, const int32_t * prefix_ids, size
     ggml_tensor * x = embed_tokens(ctx, lm, t_ids); // [D, P]
     std::vector<ggml_tensor *> ks(L), vs(L);
     for (int32_t i = 0; i < L; ++i) {
-        x = run_lm_block(ctx, x, lm->blocks[i], H, lm->kv_heads, lm->runner.is_cpu, lm->kv_type,
+        x = run_lm_block(ctx, x, lm->blocks[i], H, lm->kv_heads, lm->runner, lm->kv_type,
                          lm->pin_attn_cpu ? &lm->runner : nullptr,
                          t_pos, t_mask, nullptr, nullptr, nullptr, nullptr, &ks[i], &vs[i]);
     }
@@ -554,7 +607,7 @@ int32_t mg_charlm_prefill_prefix(MgCharLM * lm, const int32_t * prefix_ids, size
         ggml_build_forward_expand(gf, ks[i]);
         ggml_build_forward_expand(gf, vs[i]);
     }
-    lm->runner.alloc_graph(gf);
+    lm->alloc_graph(gf, Plan::Prefill);
     ggml_backend_tensor_set(t_ids, prefix_ids, 0, (size_t)P * sizeof(int32_t));
     ggml_backend_tensor_set(t_pos, pos.data(), 0, (size_t)P * sizeof(int32_t));
     ggml_backend_tensor_set(t_mask, mask.data(), 0, mask.size() * sizeof(float));
@@ -633,7 +686,7 @@ int32_t mg_charlm_eval_dag_forward(
             pV[i] = ggml_new_tensor_3d(ctx, lm->kv_type, hd, P, lm->kv_heads);
             dK[i] = ggml_new_tensor_3d(ctx, lm->kv_type, hd, R, lm->kv_heads);
             dV[i] = ggml_new_tensor_3d(ctx, lm->kv_type, hd, R, lm->kv_heads);
-            x = run_lm_block(ctx, x, lm->blocks[i], H, lm->kv_heads, lm->runner.is_cpu, lm->kv_type,
+            x = run_lm_block(ctx, x, lm->blocks[i], H, lm->kv_heads, lm->runner, lm->kv_type,
                              lm->pin_attn_cpu ? &lm->runner : nullptr,
                              t_pos, t_mask, pK[i], pV[i], dK[i], dV[i], &newK[i], &newV[i]);
         }
@@ -660,45 +713,41 @@ int32_t mg_charlm_eval_dag_forward(
             ggml_build_forward_expand(gf, newK[i]);
             ggml_build_forward_expand(gf, newV[i]);
         }
-        lm->runner.alloc_graph(gf);
+        lm->alloc_graph(gf, logits ? Plan::Incremental : Plan::Dynamic);
         ggml_backend_tensor_set(t_ids, dag_toks + R, 0, (size_t)tailM * sizeof(int32_t));
         ggml_backend_tensor_set(t_pos, dag_pos + R, 0, (size_t)tailM * sizeof(int32_t));
         ggml_backend_tensor_set(t_mask, mask_f32, 0, mask_rows * mask_cols * sizeof(float));
         if (t_prev_states) {
-            std::vector<float> prev_st((size_t)(1 + R) * D);
-            std::memcpy(prev_st.data(), lm->prefix_last.data(), (size_t)D * sizeof(float));
-            std::memcpy(prev_st.data() + D, lm->dag_norm.data(), (size_t)R * D * sizeof(float));
-            ggml_backend_tensor_set(t_prev_states, prev_st.data(), 0, prev_st.size() * sizeof(float));
+            const size_t row_bytes = (size_t)D * sizeof(float);
+            ggml_backend_tensor_set(t_prev_states, lm->prefix_last.data(), 0, row_bytes);
+            ggml_backend_tensor_set(t_prev_states, lm->dag_norm.data(), row_bytes, R * row_bytes);
             ggml_backend_tensor_set(t_urows, unique_rows.data(), 0, (size_t)U * sizeof(int32_t));
         }
         for (int32_t i = 0; i < L; ++i) {
             ggml_backend_tensor_set(pK[i], lm->prefix_k[i].data(), 0, lm->prefix_k[i].size());
             ggml_backend_tensor_set(pV[i], lm->prefix_v[i].data(), 0, lm->prefix_v[i].size());
-            auto dk_sl = slice_kv_raw(lm->dag_k[i].data(), hd, lm->cached_dag_len, lm->kv_heads, 0, R, lm->kv_elem_bytes);
-            auto dv_sl = slice_kv_raw(lm->dag_v[i].data(), hd, lm->cached_dag_len, lm->kv_heads, 0, R, lm->kv_elem_bytes);
-            ggml_backend_tensor_set(dK[i], dk_sl.data(), 0, dk_sl.size());
-            ggml_backend_tensor_set(dV[i], dv_sl.data(), 0, dv_sl.size());
+            const size_t head_bytes = (size_t)R * hd * lm->kv_elem_bytes;
+            const size_t src_pitch = (size_t)lm->cached_dag_len * hd * lm->kv_elem_bytes;
+            ggml_backend_tensor_set_2d(dK[i], lm->dag_k[i].data(), 0, head_bytes, lm->kv_heads, head_bytes, src_pitch);
+            ggml_backend_tensor_set_2d(dV[i], lm->dag_v[i].data(), 0, head_bytes, lm->kv_heads, head_bytes, src_pitch);
         }
         lm->runner.compute_graph(gf);
 
         if (logits) {
             gather_logprobs_from_tensor(lm, logits, U, local_rows, q_toks, n_queries, out_logprobs);
         }
-        std::vector<float> new_dag_norm((size_t)M * D);
-        std::memcpy(new_dag_norm.data(), lm->dag_norm.data(), (size_t)R * D * sizeof(float));
-        ggml_backend_tensor_get(tail_norm, new_dag_norm.data() + (size_t)R * D, 0, (size_t)tailM * D * sizeof(float));
+        lm->dag_norm.resize((size_t)M * D);
+        ggml_backend_tensor_get(tail_norm, lm->dag_norm.data() + (size_t)R * D, 0, (size_t)tailM * D * sizeof(float));
         const size_t tail_kv_bytes = (size_t)lm->kv_heads * tailM * hd * lm->kv_elem_bytes;
         std::vector<uint8_t> tk, tv;
-        if (!lm->runner.is_cpu) {
+        if (L > 0 && !lm->readable(newK[0])) {
             tk.resize(tail_kv_bytes);
             tv.resize(tail_kv_bytes);
         }
         for (int32_t i = 0; i < L; ++i) {
-            auto dk_prev = slice_kv_raw(lm->dag_k[i].data(), hd, lm->cached_dag_len, lm->kv_heads, 0, R, lm->kv_elem_bytes);
-            auto dv_prev = slice_kv_raw(lm->dag_v[i].data(), hd, lm->cached_dag_len, lm->kv_heads, 0, R, lm->kv_elem_bytes);
             const uint8_t * tk_ptr = nullptr;
             const uint8_t * tv_ptr = nullptr;
-            if (lm->runner.is_cpu) {
+            if (tk.empty()) {
                 tk_ptr = (const uint8_t *)newK[i]->data;
                 tv_ptr = (const uint8_t *)newV[i]->data;
             } else {
@@ -707,10 +756,9 @@ int32_t mg_charlm_eval_dag_forward(
                 tk_ptr = tk.data();
                 tv_ptr = tv.data();
             }
-            lm->dag_k[i] = concat_kv_raw(dk_prev.data(), R, tk_ptr, tailM, hd, lm->kv_heads, lm->kv_elem_bytes);
-            lm->dag_v[i] = concat_kv_raw(dv_prev.data(), R, tv_ptr, tailM, hd, lm->kv_heads, lm->kv_elem_bytes);
+            lm->dag_k[i] = concat_kv_raw(lm->dag_k[i].data(), lm->cached_dag_len, R, tk_ptr, tailM, hd, lm->kv_heads, lm->kv_elem_bytes);
+            lm->dag_v[i] = concat_kv_raw(lm->dag_v[i].data(), lm->cached_dag_len, R, tv_ptr, tailM, hd, lm->kv_heads, lm->kv_elem_bytes);
         }
-        lm->dag_norm = std::move(new_dag_norm);
         lm->cached_dag_len = M;
         ggml_free(ctx);
         return 0;
@@ -727,7 +775,7 @@ int32_t mg_charlm_eval_dag_forward(
         for (int32_t i = 0; i < L; ++i) {
             pK[i] = ggml_new_tensor_3d(ctx, lm->kv_type, hd, P, lm->kv_heads);
             pV[i] = ggml_new_tensor_3d(ctx, lm->kv_type, hd, P, lm->kv_heads);
-            x = run_lm_block(ctx, x, lm->blocks[i], H, lm->kv_heads, lm->runner.is_cpu, lm->kv_type,
+            x = run_lm_block(ctx, x, lm->blocks[i], H, lm->kv_heads, lm->runner, lm->kv_type,
                              lm->pin_attn_cpu ? &lm->runner : nullptr,
                              t_pos, t_mask, pK[i], pV[i], nullptr, nullptr, &newK[i], &newV[i]);
         }
@@ -754,7 +802,7 @@ int32_t mg_charlm_eval_dag_forward(
             ggml_build_forward_expand(gf, newK[i]);
             ggml_build_forward_expand(gf, newV[i]);
         }
-        lm->runner.alloc_graph(gf);
+        lm->alloc_graph(gf, logits ? Plan::PrefixHit : Plan::Dynamic);
         ggml_backend_tensor_set(t_ids, dag_toks, 0, (size_t)M * sizeof(int32_t));
         ggml_backend_tensor_set(t_pos, dag_pos, 0, (size_t)M * sizeof(int32_t));
         ggml_backend_tensor_set(t_mask, mask_f32, 0, mask_rows * mask_cols * sizeof(float));
@@ -804,7 +852,7 @@ int32_t mg_charlm_eval_dag_forward(
     ggml_tensor * x = embed_tokens(ctx, lm, t_ids);
     std::vector<ggml_tensor *> ks(L), vs(L);
     for (int32_t i = 0; i < L; ++i) {
-        x = run_lm_block(ctx, x, lm->blocks[i], H, lm->kv_heads, lm->runner.is_cpu, lm->kv_type,
+        x = run_lm_block(ctx, x, lm->blocks[i], H, lm->kv_heads, lm->runner, lm->kv_type,
                          lm->pin_attn_cpu ? &lm->runner : nullptr,
                          t_pos, t_mask, nullptr, nullptr, nullptr, nullptr, &ks[i], &vs[i]);
     }
@@ -829,7 +877,7 @@ int32_t mg_charlm_eval_dag_forward(
         ggml_build_forward_expand(gf, ks[i]);
         ggml_build_forward_expand(gf, vs[i]);
     }
-    lm->runner.alloc_graph(gf);
+    lm->alloc_graph(gf, logits ? Plan::Full : Plan::Dynamic);
     ggml_backend_tensor_set(t_ids, toks.data(), 0, (size_t)T * sizeof(int32_t));
     ggml_backend_tensor_set(t_pos, pos.data(), 0, (size_t)T * sizeof(int32_t));
     ggml_backend_tensor_set(t_mask, mask_f32, 0, mask_rows * mask_cols * sizeof(float));
@@ -845,7 +893,7 @@ int32_t mg_charlm_eval_dag_forward(
     lm->cached_prefix_ids.assign(prefix_ids, prefix_ids + P);
     lm->prefix_last.resize(D);
     lm->dag_norm.resize((size_t)M * D);
-    if (lm->runner.is_cpu) {
+    if (lm->readable(tail_norm)) {
         const float * st_ptr = (const float *)tail_norm->data;
         std::memcpy(lm->prefix_last.data(), st_ptr, (size_t)D * sizeof(float));
         std::memcpy(lm->dag_norm.data(), st_ptr + D, (size_t)M * D * sizeof(float));
@@ -861,14 +909,14 @@ int32_t mg_charlm_eval_dag_forward(
     lm->dag_v.resize(L);
     const size_t full_kv_bytes = (size_t)lm->kv_heads * T * hd * lm->kv_elem_bytes;
     std::vector<uint8_t> tmp_k, tmp_v;
-    if (!lm->runner.is_cpu) {
+    if (L > 0 && !lm->readable(ks[0])) {
         tmp_k.resize(full_kv_bytes);
         tmp_v.resize(full_kv_bytes);
     }
     for (int32_t i = 0; i < L; ++i) {
         const uint8_t * kp = nullptr;
         const uint8_t * vp = nullptr;
-        if (lm->runner.is_cpu) {
+        if (tmp_k.empty()) {
             kp = (const uint8_t *)ks[i]->data;
             vp = (const uint8_t *)vs[i]->data;
         } else {
@@ -877,10 +925,10 @@ int32_t mg_charlm_eval_dag_forward(
             kp = tmp_k.data();
             vp = tmp_v.data();
         }
-        lm->prefix_k[i] = slice_kv_raw(kp, hd, T, lm->kv_heads, 0, P, lm->kv_elem_bytes);
-        lm->prefix_v[i] = slice_kv_raw(vp, hd, T, lm->kv_heads, 0, P, lm->kv_elem_bytes);
-        lm->dag_k[i] = slice_kv_raw(kp, hd, T, lm->kv_heads, P, M, lm->kv_elem_bytes);
-        lm->dag_v[i] = slice_kv_raw(vp, hd, T, lm->kv_heads, P, M, lm->kv_elem_bytes);
+        slice_kv_raw(lm->prefix_k[i], kp, hd, T, lm->kv_heads, 0, P, lm->kv_elem_bytes);
+        slice_kv_raw(lm->prefix_v[i], vp, hd, T, lm->kv_heads, 0, P, lm->kv_elem_bytes);
+        slice_kv_raw(lm->dag_k[i], kp, hd, T, lm->kv_heads, P, M, lm->kv_elem_bytes);
+        slice_kv_raw(lm->dag_v[i], vp, hd, T, lm->kv_heads, P, M, lm->kv_elem_bytes);
     }
     lm->cached_dag_len = M;
     ggml_free(ctx);
@@ -916,7 +964,7 @@ int32_t mg_charlm_eval_dag_reverse(
     ggml_tensor * t_urows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, U);
     ggml_tensor * x = embed_tokens(ctx, lm, t_ids);
     for (int32_t i = 0; i < L; ++i) {
-        x = run_lm_block(ctx, x, lm->blocks[i], H, lm->kv_heads, lm->runner.is_cpu, lm->kv_type,
+        x = run_lm_block(ctx, x, lm->blocks[i], H, lm->kv_heads, lm->runner, lm->kv_type,
                          lm->pin_attn_cpu ? &lm->runner : nullptr,
                          t_pos, t_mask, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
     }
@@ -925,7 +973,7 @@ int32_t mg_charlm_eval_dag_reverse(
 
     ggml_cgraph * gf = ggml_new_graph_custom(ctx, (size_t)L * 64 + 80, false);
     ggml_build_forward_expand(gf, logits);
-    lm->runner.alloc_graph(gf);
+    lm->alloc_graph(gf, Plan::Reverse);
     ggml_backend_tensor_set(t_ids, toks, 0, (size_t)T * sizeof(int32_t));
     ggml_backend_tensor_set(t_pos, pos, 0, (size_t)T * sizeof(int32_t));
     ggml_backend_tensor_set(t_mask, mask_f32, 0, (size_t)T * T * sizeof(float));
@@ -1046,7 +1094,7 @@ int32_t mg_charlm_exact_forward(
     for (int32_t i = 0; i < L; ++i) {
         pK[i] = ggml_new_tensor_3d(ctx, lm->kv_type, hd, P, lm->kv_heads);
         pV[i] = ggml_new_tensor_3d(ctx, lm->kv_type, hd, P, lm->kv_heads);
-        x = run_lm_block(ctx, x, lm->blocks[i], H, lm->kv_heads, lm->runner.is_cpu, lm->kv_type,
+        x = run_lm_block(ctx, x, lm->blocks[i], H, lm->kv_heads, lm->runner, lm->kv_type,
                          lm->pin_attn_cpu ? &lm->runner : nullptr,
                          t_pos, t_mask, pK[i], pV[i], nullptr, nullptr, nullptr, nullptr);
     }
@@ -1056,7 +1104,7 @@ int32_t mg_charlm_exact_forward(
 
     ggml_cgraph * gf = ggml_new_graph_custom(ctx, (size_t)L * 72 + 96, false);
     ggml_build_forward_expand(gf, logits);
-    lm->runner.alloc_graph(gf);
+    lm->alloc_graph(gf, Plan::ExactForward);
     ggml_backend_tensor_set(t_ids, trie_toks.data(), 0, trie_toks.size() * sizeof(int32_t));
     ggml_backend_tensor_set(t_pos, trie_pos.data(), 0, trie_pos.size() * sizeof(int32_t));
     ggml_backend_tensor_set(t_mask, mask.data(), 0, mask.size() * sizeof(float));
@@ -1170,7 +1218,7 @@ int32_t mg_charlm_exact_reverse(
     ggml_tensor * t_urows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, U);
     ggml_tensor * x = embed_tokens(ctx, lm, t_ids); // [D, M] (single 2D pass, B=1!)
     for (int32_t i = 0; i < L; ++i) {
-        x = run_lm_block(ctx, x, lm->blocks[i], H, lm->kv_heads, lm->runner.is_cpu, lm->kv_type,
+        x = run_lm_block(ctx, x, lm->blocks[i], H, lm->kv_heads, lm->runner, lm->kv_type,
                          lm->pin_attn_cpu ? &lm->runner : nullptr,
                          t_pos, t_mask, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
     }
@@ -1179,7 +1227,7 @@ int32_t mg_charlm_exact_reverse(
 
     ggml_cgraph * gf = ggml_new_graph_custom(ctx, (size_t)L * 64 + 80, false);
     ggml_build_forward_expand(gf, logits);
-    lm->runner.alloc_graph(gf);
+    lm->alloc_graph(gf, Plan::Reverse);
     ggml_backend_tensor_set(t_ids, trie_toks.data(), 0, trie_toks.size() * sizeof(int32_t));
     ggml_backend_tensor_set(t_pos, trie_pos.data(), 0, trie_pos.size() * sizeof(int32_t));
     ggml_backend_tensor_set(t_mask, mask.data(), 0, mask.size() * sizeof(float));

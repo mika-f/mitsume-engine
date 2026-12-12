@@ -213,8 +213,7 @@ struct FastThreadPool {
     std::mutex dispatch_mu;
     std::mutex mu;
     std::condition_variable cv_work;
-    std::atomic<uint64_t> epoch{0};
-    std::atomic<int> remaining{0};
+    alignas(64) std::atomic<uint64_t> epoch{0};
     std::atomic<int> sleeping{0};
     std::atomic<bool> stop{false};
 
@@ -222,6 +221,10 @@ struct FastThreadPool {
     void * fn_ctx = nullptr;
     int32_t total_n = 0;
     int32_t active_chunks = 0;
+
+    // Completions from other workers must not invalidate the job descriptor or
+    // the epoch cache line that idle workers are polling.
+    alignas(64) std::atomic<int> remaining{0};
 
     static inline bool & tls_in_dispatch() {
         static thread_local bool flag = false;
@@ -622,6 +625,26 @@ MITSUME_TARGET_AVX2 static inline void row_logsumexp_range_avx2(
     }
 }
 
+// Compute the same scalar libm exponential as the fallback. Reload the
+// gate after the calls so no vector must be preserved across expf, then
+// perform the original add, divide and multiply on eight independent lanes.
+MITSUME_TARGET_AVX2 static inline void swiglu_row_avx2(
+    const float * gate, const float * up, float * out, int32_t width
+) {
+    int32_t j = 0;
+    for (; j + 8 <= width; j += 8) {
+        alignas(32) float expg[8];
+        for (int k = 0; k < 8; ++k) expg[k] = std::exp(-gate[j + k]);
+        const __m256 denom = _mm256_add_ps(_mm256_set1_ps(1.0f), _mm256_load_ps(expg));
+        const __m256 silu = _mm256_div_ps(_mm256_loadu_ps(gate + j), denom);
+        _mm256_storeu_ps(out + j, _mm256_mul_ps(silu, _mm256_loadu_ps(up + j)));
+    }
+    for (; j < width; ++j) {
+        const float g = gate[j];
+        out[j] = (g / (1.0f + std::exp(-g))) * up[j];
+    }
+}
+
 MITSUME_TARGET_AVX2 static inline void apply_rope_neox_avx2(
     float * vec, int32_t half, const float * cs, const float * sn
 ) {
@@ -700,57 +723,59 @@ MITSUME_TARGET_AVX2 static inline void sgemm_nt_range_avx2(
             const float * b1 = B + (size_t)(n + 1) * ldb;
             const float * b2 = B + (size_t)(n + 2) * ldb;
             const float * b3 = B + (size_t)(n + 3) * ldb;
-            __m256 s00 = _mm256_setzero_ps(), s01 = _mm256_setzero_ps(), s02 = _mm256_setzero_ps(), s03 = _mm256_setzero_ps();
-            __m256 s10 = _mm256_setzero_ps(), s11 = _mm256_setzero_ps(), s12 = _mm256_setzero_ps(), s13 = _mm256_setzero_ps();
-            __m256 s20 = _mm256_setzero_ps(), s21 = _mm256_setzero_ps(), s22 = _mm256_setzero_ps(), s23 = _mm256_setzero_ps();
-            __m256 s30 = _mm256_setzero_ps(), s31 = _mm256_setzero_ps(), s32 = _mm256_setzero_ps(), s33 = _mm256_setzero_ps();
-            int32_t k = 0;
-            for (; k + 8 <= K; k += 8) {
-                __m256 vb0 = _mm256_loadu_ps(b0 + k);
-                __m256 vb1 = _mm256_loadu_ps(b1 + k);
-                __m256 vb2 = _mm256_loadu_ps(b2 + k);
-                __m256 vb3 = _mm256_loadu_ps(b3 + k);
-                __m256 va;
-                va = _mm256_loadu_ps(a0 + k);
-                s00 = _mm256_fmadd_ps(va, vb0, s00); s01 = _mm256_fmadd_ps(va, vb1, s01);
-                s02 = _mm256_fmadd_ps(va, vb2, s02); s03 = _mm256_fmadd_ps(va, vb3, s03);
-                va = _mm256_loadu_ps(a1 + k);
-                s10 = _mm256_fmadd_ps(va, vb0, s10); s11 = _mm256_fmadd_ps(va, vb1, s11);
-                s12 = _mm256_fmadd_ps(va, vb2, s12); s13 = _mm256_fmadd_ps(va, vb3, s13);
-                va = _mm256_loadu_ps(a2 + k);
-                s20 = _mm256_fmadd_ps(va, vb0, s20); s21 = _mm256_fmadd_ps(va, vb1, s21);
-                s22 = _mm256_fmadd_ps(va, vb2, s22); s23 = _mm256_fmadd_ps(va, vb3, s23);
-                va = _mm256_loadu_ps(a3 + k);
-                s30 = _mm256_fmadd_ps(va, vb0, s30); s31 = _mm256_fmadd_ps(va, vb1, s31);
-                s32 = _mm256_fmadd_ps(va, vb2, s32); s33 = _mm256_fmadd_ps(va, vb3, s33);
-            }
+            // Preserve the 4-row boundary and horizontal sum below, but
+            // work on two rows at once so the 8 accumulators, 4 B vectors
+            // and one A vector all fit in AVX2's 16 registers.
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 8
+#pragma GCC unroll 2
+#endif
+            for (int r = 0; r < 4; r += 2) {
+                const float * ar0 = r == 0 ? a0 : a2;
+                const float * ar1 = r == 0 ? a1 : a3;
+                float * cr0 = r == 0 ? c0 : c2;
+                float * cr1 = r == 0 ? c1 : c3;
+                __m256 s00 = _mm256_setzero_ps(), s01 = _mm256_setzero_ps(), s02 = _mm256_setzero_ps(), s03 = _mm256_setzero_ps();
+                __m256 s10 = _mm256_setzero_ps(), s11 = _mm256_setzero_ps(), s12 = _mm256_setzero_ps(), s13 = _mm256_setzero_ps();
+                int32_t k = 0;
+                for (; k + 8 <= K; k += 8) {
+                    __m256 vb0 = _mm256_loadu_ps(b0 + k);
+                    __m256 vb1 = _mm256_loadu_ps(b1 + k);
+                    __m256 vb2 = _mm256_loadu_ps(b2 + k);
+                    __m256 vb3 = _mm256_loadu_ps(b3 + k);
+                    __m256 va;
+                    va = _mm256_loadu_ps(ar0 + k);
+                    s00 = _mm256_fmadd_ps(va, vb0, s00); s01 = _mm256_fmadd_ps(va, vb1, s01);
+                    s02 = _mm256_fmadd_ps(va, vb2, s02); s03 = _mm256_fmadd_ps(va, vb3, s03);
+                    va = _mm256_loadu_ps(ar1 + k);
+                    s10 = _mm256_fmadd_ps(va, vb0, s10); s11 = _mm256_fmadd_ps(va, vb1, s11);
+                    s12 = _mm256_fmadd_ps(va, vb2, s12); s13 = _mm256_fmadd_ps(va, vb3, s13);
+                }
 #define MITSUME_STORE4(cr, r0, r1, r2, r3, ar) do { \
-                __m256 h01 = _mm256_hadd_ps((r0), (r1)); \
-                __m256 h23 = _mm256_hadd_ps((r2), (r3)); \
-                __m256 h0123 = _mm256_hadd_ps(h01, h23); \
-                __m128 v4 = _mm_add_ps(_mm256_castps256_ps128(h0123), _mm256_extractf128_ps(h0123, 1)); \
-                alignas(16) float tmp[4]; \
-                _mm_store_ps(tmp, v4); \
-                for (int32_t kk = k; kk < K; ++kk) { \
-                    float av = (ar)[kk]; \
-                    tmp[0] += av * b0[kk]; tmp[1] += av * b1[kk]; \
-                    tmp[2] += av * b2[kk]; tmp[3] += av * b3[kk]; \
-                } \
-                if (beta == 0.0f) { \
-                    (cr)[n + 0] = alpha * tmp[0]; (cr)[n + 1] = alpha * tmp[1]; \
-                    (cr)[n + 2] = alpha * tmp[2]; (cr)[n + 3] = alpha * tmp[3]; \
-                } else { \
-                    (cr)[n + 0] = alpha * tmp[0] + beta * (cr)[n + 0]; \
-                    (cr)[n + 1] = alpha * tmp[1] + beta * (cr)[n + 1]; \
-                    (cr)[n + 2] = alpha * tmp[2] + beta * (cr)[n + 2]; \
-                    (cr)[n + 3] = alpha * tmp[3] + beta * (cr)[n + 3]; \
-                } \
-            } while (0)
-            MITSUME_STORE4(c0, s00, s01, s02, s03, a0);
-            MITSUME_STORE4(c1, s10, s11, s12, s13, a1);
-            MITSUME_STORE4(c2, s20, s21, s22, s23, a2);
-            MITSUME_STORE4(c3, s30, s31, s32, s33, a3);
+                    __m256 h01 = _mm256_hadd_ps((r0), (r1)); \
+                    __m256 h23 = _mm256_hadd_ps((r2), (r3)); \
+                    __m256 h0123 = _mm256_hadd_ps(h01, h23); \
+                    __m128 v4 = _mm_add_ps(_mm256_castps256_ps128(h0123), _mm256_extractf128_ps(h0123, 1)); \
+                    alignas(16) float tmp[4]; \
+                    _mm_store_ps(tmp, v4); \
+                    for (int32_t kk = k; kk < K; ++kk) { \
+                        float av = (ar)[kk]; \
+                        tmp[0] += av * b0[kk]; tmp[1] += av * b1[kk]; \
+                        tmp[2] += av * b2[kk]; tmp[3] += av * b3[kk]; \
+                    } \
+                    if (beta == 0.0f) { \
+                        (cr)[n + 0] = alpha * tmp[0]; (cr)[n + 1] = alpha * tmp[1]; \
+                        (cr)[n + 2] = alpha * tmp[2]; (cr)[n + 3] = alpha * tmp[3]; \
+                    } else { \
+                        (cr)[n + 0] = alpha * tmp[0] + beta * (cr)[n + 0]; \
+                        (cr)[n + 1] = alpha * tmp[1] + beta * (cr)[n + 1]; \
+                        (cr)[n + 2] = alpha * tmp[2] + beta * (cr)[n + 2]; \
+                        (cr)[n + 3] = alpha * tmp[3] + beta * (cr)[n + 3]; \
+                    } \
+                } while (0)
+                MITSUME_STORE4(cr0, s00, s01, s02, s03, ar0);
+                MITSUME_STORE4(cr1, s10, s11, s12, s13, ar1);
 #undef MITSUME_STORE4
+            }
         }
         for (; n < N; ++n) {
             const float * bn = B + (size_t)n * ldb;
@@ -1007,6 +1032,66 @@ inline void cpu_sgemm_nn(
 #endif
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+// Keep bias and residual addition after the complete K reduction. The final
+// panel can be short (e.g. the vocabulary has 7459 entries).
+MITSUME_TARGET_AVX2 static inline void store_packed_row(
+    float * dst, int32_t count, const float * bias, float beta, __m256 lo, __m256 hi
+) {
+    if (count == 16) {
+        if (bias) {
+            lo = _mm256_add_ps(lo, _mm256_loadu_ps(bias));
+            hi = _mm256_add_ps(hi, _mm256_loadu_ps(bias + 8));
+        }
+        if (beta != 0.0f) {
+            lo = _mm256_add_ps(lo, _mm256_loadu_ps(dst));
+            hi = _mm256_add_ps(hi, _mm256_loadu_ps(dst + 8));
+        }
+        _mm256_storeu_ps(dst, lo);
+        _mm256_storeu_ps(dst + 8, hi);
+    } else {
+        alignas(32) float tmp[16];
+        _mm256_store_ps(tmp, lo);
+        _mm256_store_ps(tmp + 8, hi);
+        for (int32_t c = 0; c < count; ++c) {
+            float val = tmp[c] + (bias ? bias[c] : 0.0f);
+            dst[c] = (beta != 0.0f) ? (dst[c] + val) : val;
+        }
+    }
+}
+
+// Assign whole 6x16 microtiles, never pieces of a reduction. Wide LM weights
+// stay partitioned by column, while narrow Pruner matrices also split M.
+template <typename Fn>
+inline void parallel_packed_tiles(int32_t M, int32_t N, int32_t K, int32_t n_tiles, Fn && fn) {
+    const int64_t macs = (int64_t)M * N * K;
+    if (macs < 65536 || FastThreadPool::tls_in_dispatch()) {
+        fn(0, M, 0, n_tiles);
+        return;
+    }
+    const int32_t nt = global_cpu_pool().n_threads;
+    if (nt == 1) {
+        fn(0, M, 0, n_tiles);
+        return;
+    }
+
+    // Keep adjacent panels together, especially when the output rows are
+    // not 64-byte aligned. Per-panel work stealing would make neighboring
+    // workers bounce the same cache line on every output row.
+    if (n_tiles >= 2 * nt || M < 6 * nt) {
+        parallel_for_range(n_tiles, 2, [&](int32_t t0, int32_t t1) {
+            fn(0, M, t0, t1);
+        }, 1);
+    } else {
+        const int32_t blocks = (M + 5) / 6;
+        parallel_for_range(blocks, 2, [&](int32_t b0, int32_t b1) {
+            const int32_t m0 = b0 * 6;
+            fn(m0, std::min(M, b1 * 6) - m0, 0, n_tiles);
+        }, 1);
+    }
+}
+#endif
+
 // ---------- Pre-packed F32 weight matrix (6x16 AVX2+FMA for Pruner / F32 linear layers) ----------
 
 struct PackedF32Mat {
@@ -1035,6 +1120,56 @@ struct PackedF32Mat {
     }
 
 #if defined(__x86_64__) || defined(_M_X64)
+    // A single pass over the panel for each 1..5 row remainder. In
+    // particular the 5-row case need not load the weights again for row 5.
+    template <int Rows>
+    MITSUME_TARGET_AVX2 inline void matmul_tail(
+        const float * A, const float * bp, int32_t n_cnt, const float * bias,
+        float beta, float * C, int32_t ldc
+    ) const {
+        // Keep each accumulator named. GCC spills array-based accumulators
+        // back to the stack on every K step even when Rows is constant.
+        __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
+        __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
+        __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps();
+        __m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps();
+        __m256 c40 = _mm256_setzero_ps(), c41 = _mm256_setzero_ps();
+        for (int32_t k = 0; k < K; ++k, bp += 16) {
+            const __m256 b0 = _mm256_load_ps(bp);
+            const __m256 b1 = _mm256_load_ps(bp + 8);
+            if constexpr (Rows > 0) {
+                const __m256 a = _mm256_broadcast_ss(A + 0 * (size_t)K + k);
+                c00 = _mm256_fmadd_ps(a, b0, c00);
+                c01 = _mm256_fmadd_ps(a, b1, c01);
+            }
+            if constexpr (Rows > 1) {
+                const __m256 a = _mm256_broadcast_ss(A + 1 * (size_t)K + k);
+                c10 = _mm256_fmadd_ps(a, b0, c10);
+                c11 = _mm256_fmadd_ps(a, b1, c11);
+            }
+            if constexpr (Rows > 2) {
+                const __m256 a = _mm256_broadcast_ss(A + 2 * (size_t)K + k);
+                c20 = _mm256_fmadd_ps(a, b0, c20);
+                c21 = _mm256_fmadd_ps(a, b1, c21);
+            }
+            if constexpr (Rows > 3) {
+                const __m256 a = _mm256_broadcast_ss(A + 3 * (size_t)K + k);
+                c30 = _mm256_fmadd_ps(a, b0, c30);
+                c31 = _mm256_fmadd_ps(a, b1, c31);
+            }
+            if constexpr (Rows > 4) {
+                const __m256 a = _mm256_broadcast_ss(A + 4 * (size_t)K + k);
+                c40 = _mm256_fmadd_ps(a, b0, c40);
+                c41 = _mm256_fmadd_ps(a, b1, c41);
+            }
+        }
+        if constexpr (Rows > 0) store_packed_row(C + 0 * (size_t)ldc, n_cnt, bias, beta, c00, c01);
+        if constexpr (Rows > 1) store_packed_row(C + 1 * (size_t)ldc, n_cnt, bias, beta, c10, c11);
+        if constexpr (Rows > 2) store_packed_row(C + 2 * (size_t)ldc, n_cnt, bias, beta, c20, c21);
+        if constexpr (Rows > 3) store_packed_row(C + 3 * (size_t)ldc, n_cnt, bias, beta, c30, c31);
+        if constexpr (Rows > 4) store_packed_row(C + 4 * (size_t)ldc, n_cnt, bias, beta, c40, c41);
+    }
+
     MITSUME_TARGET_AVX2 void matmul_tiles_avx2(
         const float * A, int32_t M, int32_t t0, int32_t t1,
         const float * bias, float beta, float * C, int32_t ldc
@@ -1044,6 +1179,7 @@ struct PackedF32Mat {
             const int32_t n_cnt = std::min(16, N - n_base);
             const float * bp_base = panels.data() + (size_t)t * (size_t)K * 16;
 
+            const float * bias_tile = bias ? bias + n_base : nullptr;
             int32_t m = 0;
             for (; m + 6 <= M; m += 6) {
                 __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
@@ -1070,64 +1206,23 @@ struct PackedF32Mat {
                     a = _mm256_broadcast_ss(a4 + k); c40 = _mm256_fmadd_ps(a, b0, c40); c41 = _mm256_fmadd_ps(a, b1, c41);
                     a = _mm256_broadcast_ss(a5 + k); c50 = _mm256_fmadd_ps(a, b0, c50); c51 = _mm256_fmadd_ps(a, b1, c51);
                 }
-#define MITSUME_PSTORE(rr, v0_, v1_) do { \
-                    __m256 v0 = (v0_), v1 = (v1_); \
-                    float * dst = C + (size_t)(m + (rr)) * ldc + n_base; \
-                    if (n_cnt == 16) { \
-                        if (bias) { \
-                            v0 = _mm256_add_ps(v0, _mm256_loadu_ps(bias + n_base)); \
-                            v1 = _mm256_add_ps(v1, _mm256_loadu_ps(bias + n_base + 8)); \
-                        } \
-                        if (beta != 0.0f) { \
-                            v0 = _mm256_add_ps(v0, _mm256_loadu_ps(dst)); \
-                            v1 = _mm256_add_ps(v1, _mm256_loadu_ps(dst + 8)); \
-                        } \
-                        _mm256_storeu_ps(dst, v0); \
-                        _mm256_storeu_ps(dst + 8, v1); \
-                    } else { \
-                        alignas(32) float tmp[16]; \
-                        _mm256_store_ps(tmp, v0); \
-                        _mm256_store_ps(tmp + 8, v1); \
-                        for (int32_t c = 0; c < n_cnt; ++c) { \
-                            float val = tmp[c] + (bias ? bias[n_base + c] : 0.0f); \
-                            dst[c] = (beta != 0.0f) ? (dst[c] + val) : val; \
-                        } \
-                    } \
-                } while (0)
-                MITSUME_PSTORE(0, c00, c01); MITSUME_PSTORE(1, c10, c11); MITSUME_PSTORE(2, c20, c21);
-                MITSUME_PSTORE(3, c30, c31); MITSUME_PSTORE(4, c40, c41); MITSUME_PSTORE(5, c50, c51);
-#undef MITSUME_PSTORE
-            }
-            for (; m < M; ++m) {
-                __m256 c0 = _mm256_setzero_ps(), c1 = _mm256_setzero_ps();
-                const float * bp = bp_base;
-                const float * am = A + (size_t)m * K;
-                for (int32_t k = 0; k < K; ++k, bp += 16) {
-                    __m256 a = _mm256_broadcast_ss(am + k);
-                    c0 = _mm256_fmadd_ps(a, _mm256_load_ps(bp), c0);
-                    c1 = _mm256_fmadd_ps(a, _mm256_load_ps(bp + 8), c1);
-                }
                 float * dst = C + (size_t)m * ldc + n_base;
-                if (n_cnt == 16) {
-                    if (bias) {
-                        c0 = _mm256_add_ps(c0, _mm256_loadu_ps(bias + n_base));
-                        c1 = _mm256_add_ps(c1, _mm256_loadu_ps(bias + n_base + 8));
-                    }
-                    if (beta != 0.0f) {
-                        c0 = _mm256_add_ps(c0, _mm256_loadu_ps(dst));
-                        c1 = _mm256_add_ps(c1, _mm256_loadu_ps(dst + 8));
-                    }
-                    _mm256_storeu_ps(dst, c0);
-                    _mm256_storeu_ps(dst + 8, c1);
-                } else {
-                    alignas(32) float tmp[16];
-                    _mm256_store_ps(tmp, c0);
-                    _mm256_store_ps(tmp + 8, c1);
-                    for (int32_t c = 0; c < n_cnt; ++c) {
-                        float val = tmp[c] + (bias ? bias[n_base + c] : 0.0f);
-                        dst[c] = (beta != 0.0f) ? (dst[c] + val) : val;
-                    }
-                }
+                store_packed_row(dst + 0 * (size_t)ldc, n_cnt, bias_tile, beta, c00, c01);
+                store_packed_row(dst + 1 * (size_t)ldc, n_cnt, bias_tile, beta, c10, c11);
+                store_packed_row(dst + 2 * (size_t)ldc, n_cnt, bias_tile, beta, c20, c21);
+                store_packed_row(dst + 3 * (size_t)ldc, n_cnt, bias_tile, beta, c30, c31);
+                store_packed_row(dst + 4 * (size_t)ldc, n_cnt, bias_tile, beta, c40, c41);
+                store_packed_row(dst + 5 * (size_t)ldc, n_cnt, bias_tile, beta, c50, c51);
+            }
+            if (m == M) continue;
+            const float * tail = A + (size_t)m * K;
+            float * dst = C + (size_t)m * ldc + n_base;
+            switch (M - m) {
+                case 1: matmul_tail<1>(tail, bp_base, n_cnt, bias_tile, beta, dst, ldc); break;
+                case 2: matmul_tail<2>(tail, bp_base, n_cnt, bias_tile, beta, dst, ldc); break;
+                case 3: matmul_tail<3>(tail, bp_base, n_cnt, bias_tile, beta, dst, ldc); break;
+                case 4: matmul_tail<4>(tail, bp_base, n_cnt, bias_tile, beta, dst, ldc); break;
+                case 5: matmul_tail<5>(tail, bp_base, n_cnt, bias_tile, beta, dst, ldc); break;
             }
         }
     }
@@ -1136,29 +1231,9 @@ struct PackedF32Mat {
     void matmul(const float * A, int32_t M, const float * bias, float beta, float * C, int32_t ldc) const {
 #if defined(__x86_64__) || defined(_M_X64)
         if (cpu_features().avx2_fma) {
-            const int64_t flops = (int64_t)M * N * K;
-            if (flops >= 65536) {
-                const int32_t nt = global_cpu_pool().n_threads;
-                if (M >= 48 && n_tiles < nt * 2) {
-                    parallel_for_range(M, 24, [&](int32_t m0, int32_t m1) {
-                        matmul_tiles_avx2(A + (size_t)m0 * K, m1 - m0, 0, n_tiles, bias, beta, C + (size_t)m0 * ldc, ldc);
-                    }, 6);
-                    return;
-                }
-                if (n_tiles >= 4) {
-                    parallel_for_range(n_tiles, 4, [&](int32_t t0, int32_t t1) {
-                        matmul_tiles_avx2(A, M, t0, t1, bias, beta, C, ldc);
-                    }, 1);
-                    return;
-                }
-                if (M >= 16) {
-                    parallel_for_range(M, 16, [&](int32_t m0, int32_t m1) {
-                        matmul_tiles_avx2(A + (size_t)m0 * K, m1 - m0, 0, n_tiles, bias, beta, C + (size_t)m0 * ldc, ldc);
-                    }, 6);
-                    return;
-                }
-            }
-            matmul_tiles_avx2(A, M, 0, n_tiles, bias, beta, C, ldc);
+            parallel_packed_tiles(M, N, K, n_tiles, [&](int32_t m0, int32_t rows, int32_t t0, int32_t t1) {
+                matmul_tiles_avx2(A + (size_t)m0 * K, rows, t0, t1, bias, beta, C + (size_t)m0 * ldc, ldc);
+            });
             return;
         }
 #endif
@@ -1265,6 +1340,56 @@ struct PackedF16Mat {
     }
 
 #if defined(__x86_64__) || defined(_M_X64)
+    // A single pass over the panel for each 1..5 row remainder. In
+    // particular the 5-row case need not load the weights again for row 5.
+    template <int Rows>
+    MITSUME_TARGET_AVX2_F16C inline void matmul_tail(
+        const float * A, const uint16_t * bp, int32_t n_cnt, const float * bias,
+        float beta, float * C, int32_t ldc
+    ) const {
+        // Keep each accumulator named. GCC spills array-based accumulators
+        // back to the stack on every K step even when Rows is constant.
+        __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
+        __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
+        __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps();
+        __m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps();
+        __m256 c40 = _mm256_setzero_ps(), c41 = _mm256_setzero_ps();
+        for (int32_t k = 0; k < K; ++k, bp += 16) {
+            const __m256 b0 = _mm256_cvtph_ps(_mm_load_si128((const __m128i *)bp));
+            const __m256 b1 = _mm256_cvtph_ps(_mm_load_si128((const __m128i *)(bp + 8)));
+            if constexpr (Rows > 0) {
+                const __m256 a = _mm256_broadcast_ss(A + 0 * (size_t)K + k);
+                c00 = _mm256_fmadd_ps(a, b0, c00);
+                c01 = _mm256_fmadd_ps(a, b1, c01);
+            }
+            if constexpr (Rows > 1) {
+                const __m256 a = _mm256_broadcast_ss(A + 1 * (size_t)K + k);
+                c10 = _mm256_fmadd_ps(a, b0, c10);
+                c11 = _mm256_fmadd_ps(a, b1, c11);
+            }
+            if constexpr (Rows > 2) {
+                const __m256 a = _mm256_broadcast_ss(A + 2 * (size_t)K + k);
+                c20 = _mm256_fmadd_ps(a, b0, c20);
+                c21 = _mm256_fmadd_ps(a, b1, c21);
+            }
+            if constexpr (Rows > 3) {
+                const __m256 a = _mm256_broadcast_ss(A + 3 * (size_t)K + k);
+                c30 = _mm256_fmadd_ps(a, b0, c30);
+                c31 = _mm256_fmadd_ps(a, b1, c31);
+            }
+            if constexpr (Rows > 4) {
+                const __m256 a = _mm256_broadcast_ss(A + 4 * (size_t)K + k);
+                c40 = _mm256_fmadd_ps(a, b0, c40);
+                c41 = _mm256_fmadd_ps(a, b1, c41);
+            }
+        }
+        if constexpr (Rows > 0) store_packed_row(C + 0 * (size_t)ldc, n_cnt, bias, beta, c00, c01);
+        if constexpr (Rows > 1) store_packed_row(C + 1 * (size_t)ldc, n_cnt, bias, beta, c10, c11);
+        if constexpr (Rows > 2) store_packed_row(C + 2 * (size_t)ldc, n_cnt, bias, beta, c20, c21);
+        if constexpr (Rows > 3) store_packed_row(C + 3 * (size_t)ldc, n_cnt, bias, beta, c30, c31);
+        if constexpr (Rows > 4) store_packed_row(C + 4 * (size_t)ldc, n_cnt, bias, beta, c40, c41);
+    }
+
     MITSUME_TARGET_AVX2_F16C void matmul_tiles_avx2_f16c(
         const float * A, int32_t M, int32_t t0, int32_t t1,
         const float * bias, float beta, float * C, int32_t ldc
@@ -1274,6 +1399,7 @@ struct PackedF16Mat {
             const int32_t n_cnt = std::min(16, N - n_base);
             const uint16_t * bp_base = panels.data() + (size_t)t * (size_t)K * 16;
 
+            const float * bias_tile = bias ? bias + n_base : nullptr;
             int32_t m = 0;
             for (; m + 6 <= M; m += 6) {
                 __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
@@ -1290,9 +1416,6 @@ struct PackedF16Mat {
                 const float * a4 = A + (size_t)(m + 4) * K;
                 const float * a5 = A + (size_t)(m + 5) * K;
                 for (int32_t k = 0; k < K; ++k, bp += 16) {
-                    if ((k & 3) == 0 && k + 8 < K) {
-                        _mm_prefetch((const char *)(bp + 128), _MM_HINT_T0);
-                    }
                     __m256 b0 = _mm256_cvtph_ps(_mm_load_si128((const __m128i *)bp));
                     __m256 b1 = _mm256_cvtph_ps(_mm_load_si128((const __m128i *)(bp + 8)));
                     __m256 a;
@@ -1303,145 +1426,23 @@ struct PackedF16Mat {
                     a = _mm256_broadcast_ss(a4 + k); c40 = _mm256_fmadd_ps(a, b0, c40); c41 = _mm256_fmadd_ps(a, b1, c41);
                     a = _mm256_broadcast_ss(a5 + k); c50 = _mm256_fmadd_ps(a, b0, c50); c51 = _mm256_fmadd_ps(a, b1, c51);
                 }
-#define MITSUME_F16_STORE(rr, v0_, v1_) do { \
-                    __m256 v0 = (v0_), v1 = (v1_); \
-                    float * dst = C + (size_t)(m + (rr)) * ldc + n_base; \
-                    if (n_cnt == 16) { \
-                        if (bias) { \
-                            v0 = _mm256_add_ps(v0, _mm256_loadu_ps(bias + n_base)); \
-                            v1 = _mm256_add_ps(v1, _mm256_loadu_ps(bias + n_base + 8)); \
-                        } \
-                        if (beta != 0.0f) { \
-                            v0 = _mm256_add_ps(v0, _mm256_loadu_ps(dst)); \
-                            v1 = _mm256_add_ps(v1, _mm256_loadu_ps(dst + 8)); \
-                        } \
-                        _mm256_storeu_ps(dst, v0); \
-                        _mm256_storeu_ps(dst + 8, v1); \
-                    } else { \
-                        alignas(32) float tmp[16]; \
-                        _mm256_store_ps(tmp, v0); \
-                        _mm256_store_ps(tmp + 8, v1); \
-                        for (int32_t c = 0; c < n_cnt; ++c) { \
-                            float val = tmp[c] + (bias ? bias[n_base + c] : 0.0f); \
-                            dst[c] = (beta != 0.0f) ? (dst[c] + val) : val; \
-                        } \
-                    } \
-                } while (0)
-                MITSUME_F16_STORE(0, c00, c01); MITSUME_F16_STORE(1, c10, c11); MITSUME_F16_STORE(2, c20, c21);
-                MITSUME_F16_STORE(3, c30, c31); MITSUME_F16_STORE(4, c40, c41); MITSUME_F16_STORE(5, c50, c51);
-            }
-            if (m + 4 <= M) {
-                __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
-                __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
-                __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps();
-                __m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps();
-                const uint16_t * bp = bp_base;
-                const float * a0 = A + (size_t)(m + 0) * K;
-                const float * a1 = A + (size_t)(m + 1) * K;
-                const float * a2 = A + (size_t)(m + 2) * K;
-                const float * a3 = A + (size_t)(m + 3) * K;
-                for (int32_t k = 0; k < K; ++k, bp += 16) {
-                    __m256 b0 = _mm256_cvtph_ps(_mm_load_si128((const __m128i *)bp));
-                    __m256 b1 = _mm256_cvtph_ps(_mm_load_si128((const __m128i *)(bp + 8)));
-                    __m256 a;
-                    a = _mm256_broadcast_ss(a0 + k); c00 = _mm256_fmadd_ps(a, b0, c00); c01 = _mm256_fmadd_ps(a, b1, c01);
-                    a = _mm256_broadcast_ss(a1 + k); c10 = _mm256_fmadd_ps(a, b0, c10); c11 = _mm256_fmadd_ps(a, b1, c11);
-                    a = _mm256_broadcast_ss(a2 + k); c20 = _mm256_fmadd_ps(a, b0, c20); c21 = _mm256_fmadd_ps(a, b1, c21);
-                    a = _mm256_broadcast_ss(a3 + k); c30 = _mm256_fmadd_ps(a, b0, c30); c31 = _mm256_fmadd_ps(a, b1, c31);
-                }
-                MITSUME_F16_STORE(0, c00, c01); MITSUME_F16_STORE(1, c10, c11);
-                MITSUME_F16_STORE(2, c20, c21); MITSUME_F16_STORE(3, c30, c31);
-                m += 4;
-            }
-            if (m + 3 <= M) {
-                __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
-                __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
-                __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps();
-                const uint16_t * bp = bp_base;
-                const float * a0 = A + (size_t)(m + 0) * K;
-                const float * a1 = A + (size_t)(m + 1) * K;
-                const float * a2 = A + (size_t)(m + 2) * K;
-                for (int32_t k = 0; k < K; ++k, bp += 16) {
-                    __m256 b0 = _mm256_cvtph_ps(_mm_load_si128((const __m128i *)bp));
-                    __m256 b1 = _mm256_cvtph_ps(_mm_load_si128((const __m128i *)(bp + 8)));
-                    __m256 a;
-                    a = _mm256_broadcast_ss(a0 + k); c00 = _mm256_fmadd_ps(a, b0, c00); c01 = _mm256_fmadd_ps(a, b1, c01);
-                    a = _mm256_broadcast_ss(a1 + k); c10 = _mm256_fmadd_ps(a, b0, c10); c11 = _mm256_fmadd_ps(a, b1, c11);
-                    a = _mm256_broadcast_ss(a2 + k); c20 = _mm256_fmadd_ps(a, b0, c20); c21 = _mm256_fmadd_ps(a, b1, c21);
-                }
-                MITSUME_F16_STORE(0, c00, c01); MITSUME_F16_STORE(1, c10, c11); MITSUME_F16_STORE(2, c20, c21);
-                m += 3;
-            }
-#undef MITSUME_F16_STORE
-            for (; m + 2 <= M; m += 2) {
-                __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
-                __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
-                const uint16_t * bp = bp_base;
-                const float * a0 = A + (size_t)(m + 0) * K;
-                const float * a1 = A + (size_t)(m + 1) * K;
-                for (int32_t k = 0; k < K; ++k, bp += 16) {
-                    __m256 b0 = _mm256_cvtph_ps(_mm_load_si128((const __m128i *)bp));
-                    __m256 b1 = _mm256_cvtph_ps(_mm_load_si128((const __m128i *)(bp + 8)));
-                    __m256 a;
-                    a = _mm256_broadcast_ss(a0 + k); c00 = _mm256_fmadd_ps(a, b0, c00); c01 = _mm256_fmadd_ps(a, b1, c01);
-                    a = _mm256_broadcast_ss(a1 + k); c10 = _mm256_fmadd_ps(a, b0, c10); c11 = _mm256_fmadd_ps(a, b1, c11);
-                }
-                for (int rr = 0; rr < 2; ++rr) {
-                    __m256 v0 = (rr == 0) ? c00 : c10;
-                    __m256 v1 = (rr == 0) ? c01 : c11;
-                    float * dst = C + (size_t)(m + rr) * ldc + n_base;
-                    if (n_cnt == 16) {
-                        if (bias) {
-                            v0 = _mm256_add_ps(v0, _mm256_loadu_ps(bias + n_base));
-                            v1 = _mm256_add_ps(v1, _mm256_loadu_ps(bias + n_base + 8));
-                        }
-                        if (beta != 0.0f) {
-                            v0 = _mm256_add_ps(v0, _mm256_loadu_ps(dst));
-                            v1 = _mm256_add_ps(v1, _mm256_loadu_ps(dst + 8));
-                        }
-                        _mm256_storeu_ps(dst, v0);
-                        _mm256_storeu_ps(dst + 8, v1);
-                    } else {
-                        alignas(32) float tmp[16];
-                        _mm256_store_ps(tmp, v0);
-                        _mm256_store_ps(tmp + 8, v1);
-                        for (int32_t c = 0; c < n_cnt; ++c) {
-                            float val = tmp[c] + (bias ? bias[n_base + c] : 0.0f);
-                            dst[c] = (beta != 0.0f) ? (dst[c] + val) : val;
-                        }
-                    }
-                }
-            }
-            for (; m < M; ++m) {
-                __m256 c0 = _mm256_setzero_ps(), c1 = _mm256_setzero_ps();
-                const uint16_t * bp = bp_base;
-                const float * am = A + (size_t)m * K;
-                for (int32_t k = 0; k < K; ++k, bp += 16) {
-                    __m256 a = _mm256_broadcast_ss(am + k);
-                    c0 = _mm256_fmadd_ps(a, _mm256_cvtph_ps(_mm_load_si128((const __m128i *)bp)), c0);
-                    c1 = _mm256_fmadd_ps(a, _mm256_cvtph_ps(_mm_load_si128((const __m128i *)(bp + 8))), c1);
-                }
                 float * dst = C + (size_t)m * ldc + n_base;
-                if (n_cnt == 16) {
-                    if (bias) {
-                        c0 = _mm256_add_ps(c0, _mm256_loadu_ps(bias + n_base));
-                        c1 = _mm256_add_ps(c1, _mm256_loadu_ps(bias + n_base + 8));
-                    }
-                    if (beta != 0.0f) {
-                        c0 = _mm256_add_ps(c0, _mm256_loadu_ps(dst));
-                        c1 = _mm256_add_ps(c1, _mm256_loadu_ps(dst + 8));
-                    }
-                    _mm256_storeu_ps(dst, c0);
-                    _mm256_storeu_ps(dst + 8, c1);
-                } else {
-                    alignas(32) float tmp[16];
-                    _mm256_store_ps(tmp, c0);
-                    _mm256_store_ps(tmp + 8, c1);
-                    for (int32_t c = 0; c < n_cnt; ++c) {
-                        float val = tmp[c] + (bias ? bias[n_base + c] : 0.0f);
-                        dst[c] = (beta != 0.0f) ? (dst[c] + val) : val;
-                    }
-                }
+                store_packed_row(dst + 0 * (size_t)ldc, n_cnt, bias_tile, beta, c00, c01);
+                store_packed_row(dst + 1 * (size_t)ldc, n_cnt, bias_tile, beta, c10, c11);
+                store_packed_row(dst + 2 * (size_t)ldc, n_cnt, bias_tile, beta, c20, c21);
+                store_packed_row(dst + 3 * (size_t)ldc, n_cnt, bias_tile, beta, c30, c31);
+                store_packed_row(dst + 4 * (size_t)ldc, n_cnt, bias_tile, beta, c40, c41);
+                store_packed_row(dst + 5 * (size_t)ldc, n_cnt, bias_tile, beta, c50, c51);
+            }
+            if (m == M) continue;
+            const float * tail = A + (size_t)m * K;
+            float * dst = C + (size_t)m * ldc + n_base;
+            switch (M - m) {
+                case 1: matmul_tail<1>(tail, bp_base, n_cnt, bias_tile, beta, dst, ldc); break;
+                case 2: matmul_tail<2>(tail, bp_base, n_cnt, bias_tile, beta, dst, ldc); break;
+                case 3: matmul_tail<3>(tail, bp_base, n_cnt, bias_tile, beta, dst, ldc); break;
+                case 4: matmul_tail<4>(tail, bp_base, n_cnt, bias_tile, beta, dst, ldc); break;
+                case 5: matmul_tail<5>(tail, bp_base, n_cnt, bias_tile, beta, dst, ldc); break;
             }
         }
     }
@@ -1450,29 +1451,9 @@ struct PackedF16Mat {
     void matmul(const float * A, int32_t M, const float * bias, float beta, float * C, int32_t ldc) const {
 #if defined(__x86_64__) || defined(_M_X64)
         if (cpu_features().f16c) {
-            const int64_t flops = (int64_t)M * N * K;
-            if (flops >= 65536) {
-                const int32_t nt = global_cpu_pool().n_threads;
-                if (M >= 48 && n_tiles < nt * 2) {
-                    parallel_for_range(M, 24, [&](int32_t m0, int32_t m1) {
-                        matmul_tiles_avx2_f16c(A + (size_t)m0 * K, m1 - m0, 0, n_tiles, bias, beta, C + (size_t)m0 * ldc, ldc);
-                    }, 6);
-                    return;
-                }
-                if (n_tiles >= 4) {
-                    parallel_for_range(n_tiles, 4, [&](int32_t t0, int32_t t1) {
-                        matmul_tiles_avx2_f16c(A, M, t0, t1, bias, beta, C, ldc);
-                    }, 1);
-                    return;
-                }
-                if (M >= 16) {
-                    parallel_for_range(M, 16, [&](int32_t m0, int32_t m1) {
-                        matmul_tiles_avx2_f16c(A + (size_t)m0 * K, m1 - m0, 0, n_tiles, bias, beta, C + (size_t)m0 * ldc, ldc);
-                    }, 6);
-                    return;
-                }
-            }
-            matmul_tiles_avx2_f16c(A, M, 0, n_tiles, bias, beta, C, ldc);
+            parallel_packed_tiles(M, N, K, n_tiles, [&](int32_t m0, int32_t rows, int32_t t0, int32_t t1) {
+                matmul_tiles_avx2_f16c(A + (size_t)m0 * K, rows, t0, t1, bias, beta, C + (size_t)m0 * ldc, ldc);
+            });
             return;
         }
 #endif

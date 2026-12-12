@@ -78,6 +78,22 @@ mod rules {
 /// Candidates before ranking: (text, score, path).
 type Tops = Vec<(String, f32, Vec<u32>)>;
 
+/// Preserve the old stable descending score order (ascending predecessor, then
+/// rank for ties) even when partitioning a long row before the final sort.
+fn retain_fused_beam(row: &mut Vec<(f32, i32, i32)>, beam: usize) {
+    if row.len() > beam * 2 {
+        let order = |x: &(f32, i32, i32), y: &(f32, i32, i32)| {
+            y.0.total_cmp(&x.0).then_with(|| x.1.cmp(&y.1)).then_with(|| x.2.cmp(&y.2))
+        };
+        row.select_nth_unstable_by(beam, order);
+        row.truncate(beam);
+        row.sort_unstable_by(order);
+    } else {
+        row.sort_by(|x, y| y.0.total_cmp(&x.0));
+        row.truncate(beam);
+    }
+}
+
 /// Pruner, the neural network of one conversion.
 pub trait Backend {
     /// Width of pruner's transition factors.
@@ -1344,11 +1360,10 @@ impl<B: Backend> Engine<B> {
         conversion.phi = vec![0f32; edges.len()];
         conversion.left = vec![0f32; edges.len() * rank];
         conversion.right = vec![0f32; edges.len() * rank];
-        self.timing.inputs = built.elapsed();
-        Self::run_pruner(&mut self.backend, &self.config, &inputs, &mut conversion.phi, &mut conversion.left,
-                          &mut conversion.right, &mut self.timing)?;
         conversion.starts = edges.iter().map(|e| e.start).collect();
         conversion.ends = edges.iter().map(|e| e.end).collect();
+        self.timing.inputs = built.elapsed();
+        Self::run_pruner(&mut self.backend, &self.config, &inputs, &mut conversion, &mut self.timing)?;
         conversion.surfaces = edges.into_iter().map(|e| e.surface).collect();
         conversion.reading = reading;
         Ok(conversion)
@@ -1356,26 +1371,28 @@ impl<B: Backend> Engine<B> {
 
     /// Pruner's scores of every edge: in one call, or for a self-conditioned pruner, the layers up to its
     /// intermediate head, that head's CRF marginals spread over the reading, and the rest.
-    #[allow(clippy::too_many_arguments)]
-    fn run_pruner(backend: &mut B, config: &EngineConfig, inputs: &Inputs, phi: &mut [f32], left: &mut [f32],
-                   right: &mut [f32], timing: &mut Timing) -> Result<()> {
+    fn run_pruner(backend: &mut B, config: &EngineConfig, inputs: &Inputs, conversion: &mut Conversion,
+                  timing: &mut Timing) -> Result<()> {
+        let Conversion { phi, left, right, starts, ends, .. } = conversion;
         let start = Instant::now();
         if !(config.self_cond && backend.self_conditioned()) {
             let result = backend.pruner(inputs, phi, left, right).map_err(Error::Backend);
             timing.pruner_upper = start.elapsed();
             return result;
         }
-        let (edges, rank) = (phi.len(), backend.rank());
-        let (mut inter_phi, mut inter_left, mut inter_right) = (vec![0f32; edges], vec![0f32; edges * rank], vec![0f32; edges * rank]);
-        backend.pruner_lower(inputs, &mut inter_phi, &mut inter_left, &mut inter_right).map_err(Error::Backend)?;
+        // The intermediate scores die as soon as coverage is built. Reuse the
+        // conversion's output buffers and restore their initial state for the upper head.
+        let rank = backend.rank();
+        backend.pruner_lower(inputs, phi, left, right).map_err(Error::Backend)?;
         let lowered = Instant::now();
         timing.pruner_lower = lowered - start;
-        let starts: Vec<u16> = inputs.feats.iter().map(|f| f[0] as u16).collect();
-        let ends: Vec<u16> = inputs.feats.iter().map(|f| f[1] as u16).collect();
         let positions = inputs.read_tok.len();
-        let marginals = self_cond::marginals(&inter_phi, &inter_left, &inter_right, rank, backend.inter_bos(),
-                                             backend.inter_eos(), &starts, &ends, positions);
-        let coverage = self_cond::coverage(&marginals, &starts, &ends, positions);
+        let marginals = self_cond::marginals(phi, left, right, rank, backend.inter_bos(),
+                                             backend.inter_eos(), starts, ends, positions);
+        let coverage = self_cond::coverage(&marginals, starts, ends, positions);
+        phi.fill(0.0);
+        left.fill(0.0);
+        right.fill(0.0);
         let upper = Instant::now();
         timing.marginals = upper - lowered;
         let result = backend.pruner_upper(&coverage, phi, left, right).map_err(Error::Backend);
@@ -1478,8 +1495,11 @@ impl<B: Backend> Engine<B> {
         let (mut out, mut seen, mut cleans) = (Vec::new(), FxHashSet::default(), 0);
         let crf_quota = if c.k > 5 { ((c.k * 3) / 4).max(16).min(c.k) } else { c.k };
         for (score, path) in &paths {
+            if out.len() == crf_quota {
+                break;
+            }
             let text = c.text(path);
-            if seen.contains(&text) || out.len() == crf_quota {
+            if seen.contains(&text) {
                 continue;
             }
             if path.iter().any(|&e| clean.get(e as usize) == Some(&true)) {
@@ -1743,12 +1763,17 @@ impl<B: Backend> Engine<B> {
             }
         }
 
-        // Sparse map of LM transition scores (a -> b) for adjacent DAG edges.
-        let mut lm_trans: FxHashMap<(u32, u32), f32> = FxHashMap::with_capacity_and_hasher(trans_from.len(), Default::default());
+        // Index incoming LM transitions by destination. The DP still visits
+        // source edges in lattice order, independent of the caller's ordering.
+        let mut first_in = vec![usize::MAX; d];
+        let mut next_in = vec![usize::MAX; trans_from.len()];
+        let mut incoming = vec![(usize::MAX, 0.0f32); d];
         let mut in_best_non_user_tr = if has_user_edge { vec![f32::NEG_INFINITY; d] } else { Vec::new() };
         for i in 0..trans_from.len() {
             let (u, v, sc) = (trans_from[i], trans_to[i], trans_score[i]);
-            lm_trans.insert((u, v), sc);
+            if let Some(head) = first_in.get_mut(v as usize) {
+                next_in[i] = std::mem::replace(head, i);
+            }
             if has_user_edge && !dag_is_user[v as usize] && sc.is_finite() {
                 let slot = &mut in_best_non_user_tr[u as usize];
                 if sc > *slot {
@@ -1772,13 +1797,15 @@ impl<B: Backend> Engine<B> {
 
         let beam = k.max(16).min(64);
         let words = conversion.words();
-        // Per DAG edge a: sorted descending list of (score, prev_dag_edge, prev_rank).
-        let mut dp: Vec<Vec<(f32, i32, i32)>> = vec![Vec::new(); d];
+        // Sorted (score, previous DAG edge, previous rank) lists share a single allocation.
+        let mut dp: Vec<(f32, i32, i32)> = Vec::with_capacity(d * beam);
+        let mut rows = vec![0..0; d];
         let mut alpha = vec![f64::NEG_INFINITY; d];
         for &a in &by_start[0] {
             let sc = bos_s[a] + unary[a];
             if sc.is_finite() {
-                dp[a].push((sc, -1, -1));
+                rows[a] = dp.len()..dp.len() + 1;
+                dp.push((sc, -1, -1));
                 alpha[a] = sc as f64;
             }
         }
@@ -1793,16 +1820,26 @@ impl<B: Backend> Engine<B> {
                 let rb = &conversion.right[eb * dim..(eb + 1) * dim];
                 let b_is_user = dag_is_user[b];
                 cands_buf.clear();
+                // A destination tag avoids clearing the scratch row. The list
+                // is newest-first, so duplicate (a,b) keys still use the last score.
+                let mut t = first_in[b];
+                while t != usize::MAX {
+                    if let Some(slot) = incoming.get_mut(trans_from[t] as usize) {
+                        if slot.0 != b {
+                            *slot = (b, trans_score[t]);
+                        }
+                    }
+                    t = next_in[t];
+                }
                 for &a in &by_end[pos] {
-                    if dp[a].is_empty() {
+                    if rows[a].is_empty() || incoming[a].0 != b {
                         continue;
                     }
                     let ea = dag.edges[a] as usize;
                     if words.is_some_and(|w| w[ea] && w[eb]) {
                         continue;
                     }
-                    let Some(&raw_lm_tr) = lm_trans.get(&(a as u32, b as u32)) else { continue };
-                    let mut lm_tr = raw_lm_tr;
+                    let mut lm_tr = incoming[a].1;
                     if b_is_user {
                         // Neutralize OOV entry cliff into rare first char of a user word.
                         let base = if in_best_non_user_tr[a].is_finite() {
@@ -1821,14 +1858,14 @@ impl<B: Backend> Engine<B> {
                     if alpha[a].is_finite() {
                         alpha[b] = logaddexp_f64(alpha[b], alpha[a] + tr as f64);
                     }
-                    for (r, &(prev_sc, _, _)) in dp[a].iter().enumerate() {
+                    for (r, &(prev_sc, _, _)) in dp[rows[a].clone()].iter().enumerate() {
                         cands_buf.push((prev_sc + tr, a as i32, r as i32));
                     }
                 }
                 if !cands_buf.is_empty() {
-                    cands_buf.sort_by(|x, y| y.0.total_cmp(&x.0));
-                    cands_buf.truncate(beam);
-                    dp[b] = cands_buf.clone();
+                    retain_fused_beam(&mut cands_buf, beam);
+                    rows[b] = dp.len()..dp.len() + cands_buf.len();
+                    dp.extend_from_slice(&cands_buf);
                 }
             }
         }
@@ -1865,7 +1902,7 @@ impl<B: Backend> Engine<B> {
             if !eos_s[a].is_finite() {
                 continue;
             }
-            for (r, &(sc, _, _)) in dp[a].iter().enumerate() {
+            for (r, &(sc, _, _)) in dp[rows[a].clone()].iter().enumerate() {
                 finals.push((sc + eos_s[a], a, r));
             }
         }
@@ -1875,7 +1912,7 @@ impl<B: Backend> Engine<B> {
             let mut rev = Vec::new();
             loop {
                 rev.push(dag.edges[a]);
-                let (_, pa, pr) = dp[a][r];
+                let (_, pa, pr) = dp[rows[a].start + r];
                 if pa < 0 {
                     break;
                 }
@@ -2327,6 +2364,19 @@ mod tests {
         let lexicon = Lexicon::new(Dictionary::from_bytes(for_tests(entries)).unwrap());
         let chars: Vec<String> = "かんじへ漢字感変換返還缶事".chars().map(String::from).collect();
         Engine::new(lexicon, Vocab::from_chars(&chars), Fake, config)
+    }
+
+    #[test]
+    fn fused_beam_matches_stable_sort_across_ties() {
+        for predecessors in [1, 2, 3, 32] {
+            let mut row: Vec<_> = (0..predecessors)
+                .flat_map(|p| (0..16).map(move |r| ((p % 3 - r / 5) as f32, p, r)))
+                .collect();
+            let mut expected = row.clone();
+            expected.sort_by(|x, y| y.0.total_cmp(&x.0));
+            retain_fused_beam(&mut row, 16);
+            assert_eq!(row, &expected[..16]);
+        }
     }
 
     #[test]

@@ -113,21 +113,14 @@ impl EdgeStackPlan {
             .map(|&ei| marginals[ei as usize].max(1e-6).ln())
             .collect();
 
+        // Gather selected coordinates once instead of twice per cell. Keeping
+        // the diagonal out of the inner loop lets the compiler vectorize it.
+        let spans: Vec<_> = indices.iter().map(|&e| (edge_starts[e as usize], edge_ends[e as usize])).collect();
         let mut rel = vec![REL_OVERLAP; k * k];
-        for i in 0..k {
-            let ei = indices[i] as usize;
-            let si = edge_starts[ei];
-            let ti = edge_ends[ei];
+        for (i, &(si, ti)) in spans.iter().enumerate() {
             let row = &mut rel[i * k..(i + 1) * k];
-            for j in 0..k {
-                if i == j {
-                    row[j] = REL_SELF;
-                    continue;
-                }
-                let ej = indices[j] as usize;
-                let sj = edge_starts[ej];
-                let tj = edge_ends[ej];
-                row[j] = if sj == ti {
+            for (cell, &(sj, tj)) in row.iter_mut().zip(&spans) {
+                *cell = if sj == ti {
                     REL_NEXT_ADJ
                 } else if sj > ti {
                     REL_AFTER
@@ -139,6 +132,7 @@ impl EdgeStackPlan {
                     REL_OVERLAP
                 };
             }
+            row[i] = REL_SELF;
         }
 
         Self { k, indices, rel, log_m }

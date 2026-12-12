@@ -124,6 +124,7 @@ struct BackendRunner {
     std::shared_ptr<SharedThreadpool> threadpool;
     std::string name;
     bool is_cpu = false;
+    bool is_metal = false;
     bool use_blas = false;
 
     void init(int device_mode, int n_threads, size_t max_graph_nodes = 4096, bool allow_blas = true) {
@@ -150,7 +151,10 @@ struct BackendRunner {
 #ifdef GGML_USE_METAL
             if (!backend) {
                 backend = ggml_backend_metal_init();
-                if (backend) name = "ggml-metal";
+                if (backend) {
+                    is_metal = true;
+                    name = "ggml-metal";
+                }
             }
 #endif
         }
@@ -197,7 +201,7 @@ struct BackendRunner {
         if (sched && t) pinned_cpu_ops.push_back(t);
     }
 
-    void alloc_graph(ggml_cgraph * gf) {
+    void alloc_graph(ggml_cgraph * gf, bool same_topology = false) {
         if (sched) {
             ggml_backend_sched_reset(sched);
             for (ggml_tensor * t : pinned_cpu_ops) {
@@ -214,7 +218,10 @@ struct BackendRunner {
             ggml_backend_sched_alloc_graph(sched, gf);
         } else {
             pinned_cpu_ops.clear();
-            ggml_gallocr_reserve(gallocr, gf);
+            // A single-buffer gallocr can grow the plan automatically. Its
+            // size checks alone cannot distinguish all graphs with equal node
+            // counts, so reuse only when the caller guarantees the same layout.
+            if (!same_topology) ggml_gallocr_reserve(gallocr, gf);
             ggml_gallocr_alloc_graph(gallocr, gf);
         }
     }

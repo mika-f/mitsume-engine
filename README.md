@@ -31,7 +31,17 @@
 | [`mitsume-v1-small`](https://huggingface.co/sizumita/mitsume-v1-small) | 47.7M | 83.5 MB | **91.0%** | 1.09% | **18.3 ms** | [`mitsume-v1-small-mlx`](https://huggingface.co/sizumita/mitsume-v1-small-mlx) (INT8, 55.4 MB, 90.5%) |
 | [`mitsume-v1-medium`](https://huggingface.co/sizumita/mitsume-v1-medium) | 252.5M | 422.5 MB | **95.5%** | 0.49% | **33.5 ms** | [`mitsume-v1-medium-mlx`](https://huggingface.co/sizumita/mitsume-v1-medium-mlx) (INT4, 189.6 MB, 95.0%) |
 
-*Benchmarked on the 200-item [AJIMEE Bench](https://github.com/azooKey/AJIMEE-Bench) (`JWTD_v2/v1`) using exact sentence-level Top-1 match (`Acc@1`).*
+*Benchmarked on the 200-item [AJIMEE Bench](https://github.com/azooKey/AJIMEE-Bench) (`JWTD_v2/v1`) using exact sentence-level Top-1 match (`Acc@1`). Browse all 6 releases in the [Mitsume v1 Hugging Face Collection](https://huggingface.co/collections/sizumita/mitsume-v1-6b1ca3bedfee51678d8102e6).*
+
+## Documentation
+
+Full usage guides live in [`docs/`](docs/README.md):
+
+- **[Getting Started](docs/getting-started.md)** — Prerequisites, building with CPU / Metal / CUDA / Vulkan, downloading models from Hugging Face, and smoke testing
+- **[Rust API Guide](docs/rust-api.md)** — `GgmlRuntime`, one-shot & `O(1)` live-typing conversion, context KV prefill, interactive segment editing, and thread safety
+- **[C FFI & Apple Integration](docs/c-ffi-and-apple.md)** — Embedding via the cross-platform `mitsume-ggml` C API (Windows TSF / Linux fcitx5 & IBus) or building a custom backend (e.g. Apple MLX) via `mitsume-ffi` & `MitsumeEngineFFI.xcframework`
+- **[Dictionaries & Personalization](docs/dictionaries-and-personalization.md)** — User lexicon TSV, zero-copy `.mdict` extra dictionaries (Mozc / Google / ATOK / SKK), 4-axis writer style, commit/input history, and offline `mitsume-tools` builders
+- **[CLI & Benchmarking](docs/cli-and-benchmarking.md)** — `mitsume-ggml-eval` flag reference, AJIMEE JSON format, live-typing simulation, and ablation options
 
 ## Workspace Layout
 

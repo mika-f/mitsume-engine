@@ -1,0 +1,138 @@
+# Dictionaries & Personalization
+
+`mitsume-engine` supports personalization without retraining the neural models: personal user dictionaries, large zero-copy extra dictionaries, 4-axis writer style preferences, decode-time commit history, and neural input history.
+
+---
+
+## 1. User Lexicon (Personal Words)
+
+Use the **user lexicon** (`mitsume_core::user_lexicon::UserLexicon` / `mitsume_user_lexicon_*`) for personal vocabulary such as names, projects, handles, and fixed phrases.
+
+- Registered entries are overlaid directly onto the lattice at rank 0 with the median Mozc cost of their `Kind`, scored by the Pruner plus a fixed bonus (`a + b * ln(1 + count) * 2^(-days / half_life_days)`, defaults: `a = 4.0`, `b = 1.0`, `half_life_days = 30.0`), and kept reachable among candidates (`Candidate.user == true`).
+- Readings may be hiragana/katakana (normalized to hiragana, 1–32 chars) **or** lowercase Latin spellings (e.g. `github` -> `GitHub`, overlaid on English key conversions).
+
+### Kinds
+
+| Rust (`user_lexicon::Kind`) | C Constant (`mitsume.h`) | TSV Name |
+|---|---|---|
+| `Kind::Surname` | `MITSUME_USER_KIND_SURNAME` (`0`) | `人名姓` |
+| `Kind::GivenName` | `MITSUME_USER_KIND_GIVEN_NAME` (`1`) | `人名名` |
+| `Kind::Place` | `MITSUME_USER_KIND_PLACE` (`2`) | `地名` |
+| `Kind::Organization` | `MITSUME_USER_KIND_ORGANIZATION` (`3`) | `組織` |
+| `Kind::Product` | `MITSUME_USER_KIND_PRODUCT` (`4`) | `製品/作品` |
+| `Kind::Noun` | `MITSUME_USER_KIND_NOUN` (`5`) | `一般名詞` |
+| `Kind::Phrase` | `MITSUME_USER_KIND_PHRASE` (`6`) | `固定句` |
+
+### TSV File Format
+
+Saved/loaded with `UserLexicon::save` / `UserLexicon::load` (or `mitsume_user_lexicon_save` / `mitsume_user_lexicon_load`; also auto-loaded in `mitsume-ffi` if `MITSUME_USER_LEXICON` is set):
+
+```tsv
+# mitsume user lexicon 1
+みつめ	Mitsume	製品/作品	3	1735689600
+しずみ	sizumita	人名名	0	
+github	GitHub	製品/作品	5	1735689600
+```
+
+Columns: `reading`, `surface`, `kind`, `count`, `last_selected` (Unix seconds, empty if never selected).
+
+---
+
+## 2. Large-Scale Extra Dictionaries (`.mdict`)
+
+For large domain dictionaries (10,000 to 1,000,000+ entries such as medical terms, NEologd, anime/game vocabularies, or SKK dictionaries), use **extra dictionaries** (`ExtraDict` / `add_extra_dict` / `mitsume_engine_add_extra_dict`) rather than the user lexicon.
+
+### Supported Input Formats (Auto-Detected)
+
+1. **Pre-compiled `.mdict` (`MTSMDICT` binary)** — memory-mapped directly in `< 0.1 ms` with near-zero RAM overhead.
+2. **Mozc / NEologd 5-column TSV** — `reading \t left_id \t right_id \t cost \t surface`
+3. **Google Japanese Input / Mozc user / ATOK / MS-IME TSV or CSV** — `reading \t surface [\t pos ...]`
+4. **SKK dictionaries (`SKK-JISYO.*`)** — `reading /cand1;annotation/cand2/` (okuri-ari entries are automatically skipped)
+
+### Pre-Compiling to `.mdict` for Instant Startup
+
+Text dictionaries can be loaded directly (compiled in memory on load), or compiled once to `.mdict` for instant zero-copy `mmap` loading:
+
+```rust
+use std::path::Path;
+use mitsume_core::extra_dict;
+
+let stats = extra_dict::compile_file(
+    Path::new("./SKK-JISYO.L"),
+    Path::new("./SKK-JISYO.L.mdict"),
+)?;
+println!(
+    "Compiled {} entries across {} readings (skipped {})",
+    stats.entry_count, stats.reading_count, stats.skipped_lines
+);
+```
+
+In C (`mitsume.h`):
+
+```c
+MitsumeExtraDictStats stats = {0};
+mitsume_extra_dict_compile("SKK-JISYO.L", "SKK-JISYO.L.mdict", &stats);
+mitsume_engine_add_extra_dict(engine, "skk-l", "SKK-JISYO.L.mdict", NULL, NULL);
+/* Later, unload by ID: */
+mitsume_engine_remove_extra_dict(engine, "skk-l", NULL);
+```
+
+- Multiple extra dictionaries can be loaded simultaneously under distinct string IDs (`"medical"`, `"skk-l"`, etc.) and added/removed independently at runtime.
+- Per reading, up to 16 surfaces per extra dictionary are injected so huge dictionaries never crowd out regular candidates inside the per-position lattice cap.
+
+---
+
+## 3. Writer Style Preferences (4 Axes)
+
+`mitsume-v1` Pruners accept 4 per-edge categorical style axes (with zero overhead when unset):
+
+| Axis | Field (`Style`) | Values | Effect |
+|---|---|---|---|
+| 0 | `numerals` | `UNSET (0)`, `ARABIC (1)`, `KANJI (2)` | Quantities, dates, counts (`3人` / `2024年` vs `三人` / `二〇二四年`). Lexicalized kanji words (`一般`, `一番`) stay untouched. |
+| 1 | `alnum_width` | `UNSET (0)`, `HALF (1)`, `FULL (2)` | Latin letters and digits (`A1` vs `Ａ１`). When `UNSET`, full-width context automatically triggers full-width fallback (`Style::with_context_fallback`). |
+| 2 | `symbol_width` | `UNSET (0)`, `HALF (1)`, `FULL (2)` | ASCII symbols with full-width forms (`!` vs `！`; excludes `,` and `.`). |
+| 3 | `native_counts` | `UNSET (0)`, `ARABIC (1)`, `KANJI (2)` | Native counters (`1つ` / `2人` vs `一つ` / `二人`). |
+
+---
+
+## 4. Commit History & Neural Input History
+
+`mitsume-engine` tracks two complementary forms of user history:
+
+1. **Confirmed Commit History (`History` / `mitsume_history_*`)**
+   - Applied as a decode-time score bonus after the Pruner (never alters the lattice).
+   - Learns spelling preferences (kana, Latin/width, kanji/names) and number formats before counters (`半角`, `全角`, `漢数字`, `カンマ区切り`), with exponential half-life decay (default 30 days) and surrounding-reading context boost.
+   - Capacity defaults to 10,000 items (LRU eviction). Persisted as `# mitsume history 1` TSV (`History::save` / `History::load`, or auto-loaded in `mitsume-ffi` via `MITSUME_HISTORY`).
+
+2. **Neural Input History (`InputHistory` / `mitsume_input_history_*`)**
+   - Records committed sentences (1–3 segment phrases with count, recency age, coarse POS, and 3-char left/right reading context; up to 25,000 entries, evicted to 20,000).
+   - Recalls up to 24 matching items per conversion and feeds 7 categorical feature columns directly into the neural Pruner (`Backend::reads_history() == true`).
+   - Persisted as `# mitsume input history 1` TSV (`mitsume_input_history_save` / `mitsume_input_history_load`).
+
+---
+
+## 5. Building System Dictionaries Offline (`mitsume-tools`)
+
+Official `mitsume-v1` bundles on Hugging Face already ship pre-built `lexicon.dict` and `english.dat` files. If you want to rebuild them from raw Mozc OSS + SudachiDict sources or a custom English word list, use `crates/mitsume-tools`:
+
+### Build `lexicon.dict` (`mitsume-dict`)
+
+```bash
+cargo run --release -p mitsume-tools --bin mitsume-dict -- \
+  --mozc /path/to/mozc_dict_dir \
+  --sudachi /path/to/sudachi_csv_dir \
+  --out ./lexicon.dict \
+  --top-n 60 \
+  --top-n-sudachi 30
+```
+
+### Build `english.dat` (`mitsume-english`)
+
+```bash
+cargo run --release -p mitsume-tools --bin mitsume-english -- \
+  --dictionary ./lexicon.dict \
+  --words /path/to/english_words.tsv \
+  --out ./english.dat
+```
+
+Pass `--probe github pythonno` to inspect individual English word entries and typed-key scores.

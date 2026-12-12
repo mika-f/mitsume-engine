@@ -12,7 +12,7 @@ pub struct MitsumeGgmlConfig {
     pub model_dir: *const libc::c_char,
     /// 0 = auto (best GPU if available, else CPU), 1 = force CPU, 2 = force GPU
     pub device_mode: i32,
-    /// -1 = default (Q8_0), 0 = Q4_0, 1 = Q4_K, 2 = Q8_0, 3 = F16, 4 = Q4_1, 5 = Q5_K, 6 = Q6_K
+    /// -1 = default (F16), 0 = Q4_0, 1 = Q4_K, 2 = Q8_0, 3 = F16, 4 = Q4_1, 5 = Q5_K, 6 = Q6_K
     pub lm_quant: i32,
     /// 0 = auto thread count
     pub n_threads: i32,
@@ -58,7 +58,7 @@ pub extern "C" fn mitsume_ggml_open(cfg: *const MitsumeGgmlConfig) -> *mut GgmlR
         4 => QuantMode::Q4_1,
         5 => QuantMode::Q5K,
         6 => QuantMode::Q6K,
-        _ => QuantMode::Q8_0,
+        _ => QuantMode::F16,
     };
     opts.n_threads = cfg.n_threads;
     match GgmlRuntime::open(Path::new(dir), opts) {

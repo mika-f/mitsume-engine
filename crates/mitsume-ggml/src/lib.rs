@@ -237,7 +237,7 @@ impl Default for RuntimeOptions {
         let tt = ThreeTierConfig::default();
         Self {
             device: DeviceMode::Auto,
-            lm_quant: QuantMode::Q8_0,
+            lm_quant: QuantMode::F16,
             n_threads: 0,
             use_lm: true,
             use_rev: true,

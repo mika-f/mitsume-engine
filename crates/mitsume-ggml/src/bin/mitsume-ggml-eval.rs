@@ -81,7 +81,7 @@ Required:
 
 Runtime options:
   --device auto|cpu|gpu   Inference device (default: auto)
-  --quant MODE            LM quantization: f16, q8_0 (default), q6_k, q5_k, q4_k, q4_1, q4_0
+  --quant MODE            LM quantization: f16 (default), q8_0, q6_k, q5_k, q4_k, q4_1, q4_0
   --threads N             CPU worker threads (default: auto)
   --extra-dict FILE       Load an additional user/domain dictionary (.mdict or TSV/SKK; repeatable)
   --pool K                Number of top candidates to return (default: 5)
@@ -153,7 +153,7 @@ fn main() {
             "f16" => QuantMode::F16,
             other => {
                 eprintln!("unknown --quant {other}, using q8_0");
-                QuantMode::Q8_0
+                QuantMode::F16
             }
         };
     }

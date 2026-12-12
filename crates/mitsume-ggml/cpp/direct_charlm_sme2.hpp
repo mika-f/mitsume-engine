@@ -20,8 +20,8 @@ struct DirectMatScratch {
 };
 
 struct Sme2PackedWeight {
-    enum class Kind { Sme2Bf16, Int8Q8, PackedF32 };
-    Kind kind = Kind::Int8Q8;
+    enum class Kind { Sme2Bf16, Int8Q8, PackedF16, PackedF32 };
+    Kind kind = Kind::PackedF16;
     size_t N = 0;
     size_t K = 0;
 #ifdef MITSUME_HAVE_SME2_KAI
@@ -29,13 +29,14 @@ struct Sme2PackedWeight {
     std::vector<uint8_t> rhs_packed;
 #endif
     mitsume_cpu::PackedInt8Mat int8_mat;
+    mitsume_cpu::PackedF16Mat f16_mat;
     mitsume_cpu::PackedF32Mat f32_mat;
 
     /// Pack a PyTorch row-major `[N, K]` F32 weight matrix into the fastest native CPU format:
     /// - Apple M4+: KleidiAI SME2 BF16 MOPA
-    /// - Intel/AMD x86_64 & non-SME2 ARM64: block-64 symmetric INT8 (AVX-512 VNNI / AVX-VNNI / AVX2+FMA / NEON)
-    ///   or pre-packed 6x16 F32 when `K % 64 != 0`.
-    void pack_nxk_f32(const float * w_nxk, size_t n, size_t k, bool use_sme2 = false) {
+    /// - Lossless FP16 (`!use_int8`): pre-packed 6x16 F16 (F16C+AVX2+FMA) or F32 fallback (exact parity with Metal FP16)
+    /// - Explicit INT8 (`use_int8`): block-64 symmetric INT8 (AVX-512 VNNI / AVX-VNNI / AVX2+FMA / NEON)
+    void pack_nxk_f32(const float * w_nxk, size_t n, size_t k, bool use_sme2 = false, bool use_int8 = false) {
         N = n;
         K = k;
 #ifdef MITSUME_HAVE_SME2_KAI
@@ -64,9 +65,12 @@ struct Sme2PackedWeight {
 #else
         (void)use_sme2;
 #endif
-        if (K % 64 == 0) {
+        if (use_int8 && K % 64 == 0) {
             kind = Kind::Int8Q8;
             int8_mat.pack_nxk_f32(w_nxk, (int32_t)N, (int32_t)K);
+        } else if (mitsume_cpu::cpu_features().f16c) {
+            kind = Kind::PackedF16;
+            f16_mat.pack_nxk_f32(w_nxk, (int32_t)N, (int32_t)K);
         } else {
             kind = Kind::PackedF32;
             f32_mat.pack_nxk_f32(w_nxk, (int32_t)N, (int32_t)K);
@@ -90,6 +94,8 @@ struct Sme2PackedWeight {
         if (kind == Kind::Int8Q8) {
             mitsume_cpu::quantize_rows_q8(x, (int32_t)M, (int32_t)K, scratch.act_q8);
             int8_mat.matmul_q8(scratch.act_q8.data(), (int32_t)M, beta, out, (int32_t)N);
+        } else if (kind == Kind::PackedF16) {
+            f16_mat.matmul(x, (int32_t)M, nullptr, beta, out, (int32_t)N);
         } else {
             f32_mat.matmul(x, (int32_t)M, nullptr, beta, out, (int32_t)N);
         }
@@ -172,16 +178,22 @@ struct DirectSme2CharLM {
         const int32_t hd = D / H;
         const int32_t L = cfg.layers;
 
-        // Apple M4+: KleidiAI BF16 SME2 MOPA; Intel/AMD x86_64 & non-SME2 ARM64: block-64 INT8.
+        // Apple M4+: KleidiAI BF16 SME2 MOPA; Intel/AMD x86_64 & non-SME2 ARM64: lossless F16C/F32 by default,
+        // or block-64 INT8 (with lossless output head) when MG_QUANT_Q8_0 is explicitly selected.
 #ifdef MITSUME_HAVE_SME2_KAI
         use_sme2 = has_arm_sme2();
 #else
         use_sme2 = false;
 #endif
+        const bool use_int8 = (!use_sme2 && cfg.quant_mode == MG_QUANT_Q8_0);
         if (use_sme2) {
             backend_label = "direct-sme2(bf16)";
-        } else {
+        } else if (use_int8) {
             backend_label = std::string("direct-cpu(") + mitsume_cpu::PackedInt8Mat::isa_label() + ",int8)";
+        } else if (mitsume_cpu::cpu_features().f16c) {
+            backend_label = "direct-cpu(avx2-f16c,f16)";
+        } else {
+            backend_label = "direct-cpu(f32)";
         }
 
         auto get_req = [&](const std::string & name) -> const MgTensorView * {
@@ -224,7 +236,7 @@ struct DirectSme2CharLM {
                     ep_t[(size_t)e * D + d] = emb_proj_f32[(size_t)d * emb_dim + e];
                 }
             }
-            emb_proj_out.pack_nxk_f32(ep_t.data(), (size_t)emb_dim, (size_t)D, use_sme2);
+            emb_proj_out.pack_nxk_f32(ep_t.data(), (size_t)emb_dim, (size_t)D, use_sme2, false);
         }
 
         // Precompute RoPE cos/sin table
@@ -240,8 +252,8 @@ struct DirectSme2CharLM {
             }
         }
 
-        // Pack all layer weights + output vocab head ([out_vocab, emb_dim])
-        emb_head.pack_nxk_f32(emb_f32.data(), (size_t)out_vocab, (size_t)emb_dim, use_sme2);
+        // Pack all layer weights + output vocab head ([out_vocab, emb_dim], always lossless F16/F32/BF16)
+        emb_head.pack_nxk_f32(emb_f32.data(), (size_t)out_vocab, (size_t)emb_dim, use_sme2, false);
 
         const int32_t F_default = cfg.ffn;
         const int32_t qkv_out = (H + 2 * kv_heads) * hd;
@@ -262,17 +274,17 @@ struct DirectSme2CharLM {
             }
             blk.ffn_dim = F;
             if (F > max_ffn) max_ffn = F;
-            blk.qkv.pack_nxk_f32(w_qkv.data(), (size_t)qkv_out, (size_t)D, use_sme2);
-            blk.proj.pack_nxk_f32(w_prj.data(), (size_t)D, (size_t)D, use_sme2);
+            blk.qkv.pack_nxk_f32(w_qkv.data(), (size_t)qkv_out, (size_t)D, use_sme2, use_int8);
+            blk.proj.pack_nxk_f32(w_prj.data(), (size_t)D, (size_t)D, use_sme2, use_int8);
             if (is_swiglu) {
                 std::vector<float> w_gu((size_t)(2 * F) * D);
                 std::memcpy(w_gu.data(), w_fc_gate.data(), w_fc_gate.size() * sizeof(float));
                 std::memcpy(w_gu.data() + w_fc_gate.size(), w_fc1.data(), w_fc1.size() * sizeof(float));
-                blk.fc1.pack_nxk_f32(w_gu.data(), (size_t)(2 * F), (size_t)D, use_sme2);
+                blk.fc1.pack_nxk_f32(w_gu.data(), (size_t)(2 * F), (size_t)D, use_sme2, use_int8);
             } else {
-                blk.fc1.pack_nxk_f32(w_fc1.data(), (size_t)F, (size_t)D, use_sme2);
+                blk.fc1.pack_nxk_f32(w_fc1.data(), (size_t)F, (size_t)D, use_sme2, use_int8);
             }
-            blk.fc2.pack_nxk_f32(w_fc2.data(), (size_t)D, (size_t)F, use_sme2);
+            blk.fc2.pack_nxk_f32(w_fc2.data(), (size_t)D, (size_t)F, use_sme2, use_int8);
         }
         return true;
     }

@@ -4,6 +4,8 @@
 
 ![AJIMEE Bench Accuracy vs. Model Size](assets/ajimee_bench_pareto.png)
 
+![AJIMEE Bench Accuracy vs. Intel CPU Latency](assets/ajimee_bench_latency_intel.png)
+
 ## Architecture Overview
 
 `mitsume-v1` decouples lattice pruning from autoregressive language modeling so high conversion accuracy can be achieved within ~10 ms on consumer CPUs:
@@ -25,14 +27,14 @@
 
 ## Model Family (`mitsume-v1`)
 
-| Model | Total Params | FP16 Size | AJIMEE Bench (Acc@1) | CER | CPU p50 (Apple M4) | Pre-Quantized MLX Variant |
-|---|---:|---:|---:|---:|---:|---|
-| [`mitsume-v1-nano`](https://huggingface.co/sizumita/mitsume-v1-nano) | 9.95M | 18.8 MB | **90.0%** | 1.22% | **6.8 ms** | — *(already 18.8 MB FP16)* |
-| [`mitsume-v1-xsmall`](https://huggingface.co/sizumita/mitsume-v1-xsmall) | 27.6M | 50.9 MB | **90.0%** | 1.33% | **10.7 ms** | [`mitsume-v1-xsmall-mlx`](https://huggingface.co/sizumita/mitsume-v1-xsmall-mlx) (INT8, 34.0 MB, 89.0%) |
-| [`mitsume-v1-small`](https://huggingface.co/sizumita/mitsume-v1-small) | 47.7M | 83.5 MB | **91.0%** | 1.09% | **18.3 ms** | [`mitsume-v1-small-mlx`](https://huggingface.co/sizumita/mitsume-v1-small-mlx) (INT8, 55.4 MB, 90.5%) |
-| [`mitsume-v1-medium`](https://huggingface.co/sizumita/mitsume-v1-medium) | 252.5M | 422.5 MB | **95.5%** | 0.49% | **33.5 ms** | [`mitsume-v1-medium-mlx`](https://huggingface.co/sizumita/mitsume-v1-medium-mlx) (INT4, 189.6 MB, 95.0%) |
+| Model | Total Params | FP16 Size | AJIMEE Bench (Acc@1) | CER | M4 CPU p50 | Intel CPU p50 (F16C) | Pre-Quantized MLX Variant |
+|---|---:|---:|---:|---:|---:|---:|---|
+| [`mitsume-v1-nano`](https://huggingface.co/sizumita/mitsume-v1-nano) | 9.95M | 18.8 MB | **90.0%** | 1.22% | **6.8 ms** | **8.1 ms** | — *(already 18.8 MB FP16)* |
+| [`mitsume-v1-xsmall`](https://huggingface.co/sizumita/mitsume-v1-xsmall) | 27.6M | 50.9 MB | **90.0%** *(89.0% FP16)* | 1.33% | **10.7 ms** | **13.7 ms** | [`mitsume-v1-xsmall-mlx`](https://huggingface.co/sizumita/mitsume-v1-xsmall-mlx) (INT8, 34.0 MB, 89.0%) |
+| [`mitsume-v1-small`](https://huggingface.co/sizumita/mitsume-v1-small) | 47.7M | 83.5 MB | **91.0%** *(90.5% FP16)* | 1.09% | **18.3 ms** | **21.9 ms** | [`mitsume-v1-small-mlx`](https://huggingface.co/sizumita/mitsume-v1-small-mlx) (INT8, 55.4 MB, 90.5%) |
+| [`mitsume-v1-medium`](https://huggingface.co/sizumita/mitsume-v1-medium) | 252.5M | 422.5 MB | **95.5%** | 0.49% | **33.5 ms** | **41.3 ms** | [`mitsume-v1-medium-mlx`](https://huggingface.co/sizumita/mitsume-v1-medium-mlx) (INT4, 189.6 MB, 95.0%) |
 
-*Benchmarked on the 200-item [AJIMEE Bench](https://github.com/azooKey/AJIMEE-Bench) (`JWTD_v2/v1`) using exact sentence-level Top-1 match (`Acc@1`). Browse all 6 releases in the [Mitsume v1 Hugging Face Collection](https://huggingface.co/collections/sizumita/mitsume-v1-6b1ca3bedfee51678d8102e6).*
+*Benchmarked on the 200-item [AJIMEE Bench](https://github.com/azooKey/AJIMEE-Bench) (`JWTD_v2/v1`) using exact sentence-level Top-1 match (`Acc@1`, without NFKC). Intel CPU p50 measured on Intel Core Ultra 7 265F (8 threads, lossless F16C AVX2+FMA matching Apple Metal FP16). Browse all releases in the [Mitsume v1 Hugging Face Collection](https://huggingface.co/collections/sizumita/mitsume-v1-6b1ca3bedfee51678d8102e6).*
 
 ## Documentation
 

@@ -142,6 +142,7 @@ All strings are NUL-terminated UTF-8. Every function returns `MITSUME_OK` (`0`) 
 2. **Run Pruner + Lattice (`mitsume_conversion_open` / `mitsume_conversion_open_keys`)**:
    - Use `mitsume_conversion_open(engine, context, reading, k, &conv, &cands)` for hiragana readings.
    - Use `mitsume_conversion_open_keys(engine, context, keys, chunks, chunk_count, k, &conv, &cands)` when you track romaji composition chunks and want seamless English word / raw-key candidates (`english.dat`).
+   - To use a custom UTF-8 romaji table (including non-BMP Unicode such as `𛀆` U+1B006, IVS, emoji, or custom key layouts), call `mitsume_engine_set_romaji_table`, `mitsume_engine_set_romaji_table_tsv`, `mitsume_engine_load_romaji_table`, or `mitsume_engine_reset_romaji_table` (or set `MITSUME_ROMAJI_TABLE` before `mitsume_engine_open`). You can also compose keys directly through the engine's active table with `mitsume_engine_compose_romaji`.
 
 3. **Run 3-Tier Bidirectional CharLM Fusion (`mitsume_conversion_fuse_three_tier`)**:
    - Implement the 4 pure tensor callbacks in `MitsumeLmBackend`:
@@ -167,7 +168,7 @@ All strings are NUL-terminated UTF-8. Every function returns `MITSUME_OK` (`0`) 
    - `mitsume_conversion_commit` + `mitsume_input_history_record` — record confirmed commits into decode-time history and neural input history.
 
 6. **Memory Cleanup**:
-   - Every list allocated by `mitsume-ffi` has a matching `*_free` function (`mitsume_candidate_list_free`, `mitsume_segment_list_free`, `mitsume_dag_edge_list_free`, `mitsume_user_entry_list_free`, `mitsume_history_item_list_free`, `mitsume_input_history_item_list_free`, `mitsume_live_slice_free`, `mitsume_order_free`).
+   - Every list allocated by `mitsume-ffi` has a matching `*_free` function (`mitsume_candidate_list_free`, `mitsume_segment_list_free`, `mitsume_dag_edge_list_free`, `mitsume_user_entry_list_free`, `mitsume_history_item_list_free`, `mitsume_input_history_item_list_free`, `mitsume_live_slice_free`, `mitsume_chunk_list_free`, `mitsume_order_free`).
    - Always close handles with `mitsume_conversion_close` and `mitsume_engine_close`.
 
 ### 3. Threading & Error Handling Rules

@@ -81,6 +81,10 @@ struct MgCharLMConfig {
     n_threads: i32,
     layer_map_len: i32,
     layer_map: [i32; 64],
+    attn_map_len: i32,
+    attn_map: [i32; 64],
+    ffn_map_len: i32,
+    ffn_map: [i32; 64],
 }
 
 extern "C" {
@@ -224,6 +228,7 @@ pub struct RuntimeOptions {
     pub rev_gate: Option<f32>,
     pub verify_gate: f32,
     pub prior_weight: f32,
+    pub exact_pruner_weight: Option<f32>,
     pub finalist_gap: f32,
 }
 
@@ -242,6 +247,7 @@ impl Default for RuntimeOptions {
             rev_gate: None,
             verify_gate: tt.verify_gate,
             prior_weight: tt.prior_weight,
+            exact_pruner_weight: tt.exact_pruner_weight,
             finalist_gap: tt.finalist_gap,
         }
     }
@@ -587,6 +593,24 @@ impl GgmlCharLM {
             }
             layer_map_len = n as i32;
         }
+        let mut attn_map = [0i32; 64];
+        let mut attn_map_len = 0i32;
+        if let Some(am) = &cfg.attn_map {
+            let n = am.len().min(64);
+            for i in 0..n {
+                attn_map[i] = am[i];
+            }
+            attn_map_len = n as i32;
+        }
+        let mut ffn_map = [0i32; 64];
+        let mut ffn_map_len = 0i32;
+        if let Some(fm) = &cfg.ffn_map {
+            let n = fm.len().min(64);
+            for i in 0..n {
+                ffn_map[i] = fm[i];
+            }
+            ffn_map_len = n as i32;
+        }
         let c_cfg = MgCharLMConfig {
             d_model: cfg.d_model,
             layers: cfg.layers,
@@ -603,6 +627,10 @@ impl GgmlCharLM {
             n_threads,
             layer_map_len,
             layer_map,
+            attn_map_len,
+            attn_map,
+            ffn_map_len,
+            ffn_map,
         };
         let (_names, views) = collect_prefixed_views(st, prefix);
         let mut err = [0u8; 512];
@@ -838,14 +866,16 @@ impl GgmlRuntime {
                     if opts.rw.is_none() { opts.rw = sc.weight; }
                     if opts.rc.is_none() { opts.rc = sc.rev_ctx_weight; }
                     if opts.pruner_weight.is_none() { opts.pruner_weight = sc.crf_weight; }
+                    if opts.exact_pruner_weight.is_none() { opts.exact_pruner_weight = sc.exact_pruner_weight; }
                     if opts.rev_gate.is_none() { opts.rev_gate = sc.gate; }
                     let m = GgmlCharLM::from_bundle(
                         sc, "lm.shared.", &st, output_vocab_size,
                         opts.lm_quant, opts.device, opts.n_threads,
                     )?;
-                    LmHolder::Shared(m, opts.use_rev)
+                    LmHolder::Shared(m, opts.use_rev && sc.shared_bidir.unwrap_or(true))
                 } else if let Some(fc) = &lm_sec.fwd {
                     if opts.pruner_weight.is_none() { opts.pruner_weight = fc.crf_weight; }
+                    if opts.exact_pruner_weight.is_none() { opts.exact_pruner_weight = fc.exact_pruner_weight; }
                     let fwd = GgmlCharLM::from_bundle(
                         fc, "lm.fwd.", &st, output_vocab_size,
                         opts.lm_quant, opts.device, opts.n_threads,
@@ -1021,6 +1051,7 @@ impl GgmlRuntime {
             rev_gate: self.opts.rev_gate.unwrap_or(tt.rev_gate),
             verify_gate: self.opts.verify_gate,
             prior_weight: self.opts.prior_weight,
+            exact_pruner_weight: self.opts.exact_pruner_weight,
             finalist_gap: self.opts.finalist_gap,
             max_finalists: 5,
         };

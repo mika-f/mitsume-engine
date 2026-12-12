@@ -348,7 +348,6 @@ MgCharLM * mg_charlm_create(const MgCharLMConfig * cfg, const MgTensorView * ten
 
     const int32_t D = cfg->d_model;
     const ggml_type q_d = pick_lm_quant(cfg->quant_mode, D);
-    const ggml_type q_ffn = pick_lm_quant(cfg->quant_mode, cfg->ffn);
     // Output vocab head: F32 on CPU+BLAS (zero-dequant AMX/BLAS + lossless), F16 everywhere else.
     const ggml_type q_head = (lm->runner.is_cpu && lm->runner.use_blas) ? GGML_TYPE_F32 : GGML_TYPE_F16;
 
@@ -386,7 +385,8 @@ MgCharLM * mg_charlm_create(const MgCharLMConfig * cfg, const MgTensorView * ten
         delete lm; return nullptr;
     }
     lm->use_rmsnorm = (tmap.find("norm.bias") == tmap.end());
-    lm->is_swiglu = (tmap.find("blocks.0.fc_gate.weight") != tmap.end());
+    lm->is_swiglu = (tmap.find("blocks.0.fc_gate.weight") != tmap.end() ||
+                     tmap.find("ffns.0.fc_gate.weight") != tmap.end());
     const int32_t E = lm->emb_dim;
     // emb_f16 is consumed by ggml_get_rows -> must stay in standard buffer (never CPU_REPACK).
     lm->emb_f16 = ggml_new_tensor_2d(lm->weight_ctx, GGML_TYPE_F16, E, lm->emb_rows);
@@ -420,7 +420,7 @@ MgCharLM * mg_charlm_create(const MgCharLMConfig * cfg, const MgTensorView * ten
     uploads.emplace_back(lm->emb_head, std::move(emb_f32));
     uploads.emplace_back(lm->norm_w, view_to_f32(*v_nw));
 
-    const int32_t F = cfg->ffn;
+    const int32_t F_default = cfg->ffn;
     const int32_t hd = D / cfg->heads;
     const int32_t qkv_out = (cfg->heads + 2 * lm->kv_heads) * hd;
     lm->blocks.resize(cfg->layers);
@@ -428,14 +428,18 @@ MgCharLM * mg_charlm_create(const MgCharLMConfig * cfg, const MgTensorView * ten
         auto & blk = lm->blocks[i];
         std::vector<float> ln1w, ln1b, ln2w, ln2b, w_qkv, w_proj, w_fc_gate, w_fc1, w_fc2;
         std::string w_err;
-        if (!load_charlm_layer_f32(tmap, i, D, qkv_out, F,
+        int32_t F = F_default;
+        if (!load_charlm_layer_f32(tmap, i, D, qkv_out, F_default,
                                    cfg->layer_map_len > 0 ? cfg->layer_map : nullptr, cfg->layer_map_len,
-                                   lm->use_rmsnorm, lm->is_swiglu,
+                                   cfg->attn_map_len > 0 ? cfg->attn_map : nullptr, cfg->attn_map_len,
+                                   cfg->ffn_map_len > 0 ? cfg->ffn_map : nullptr, cfg->ffn_map_len,
+                                   lm->use_rmsnorm, lm->is_swiglu, F,
                                    ln1w, ln1b, ln2w, ln2b,
                                    w_qkv, w_proj, w_fc_gate, w_fc1, w_fc2, w_err)) {
             set_err(err_buf, err_cap, w_err);
             delete lm; return nullptr;
         }
+        const ggml_type q_ffn_layer = pick_lm_quant(cfg->quant_mode, F);
         blk.ln1_w = ggml_new_tensor_1d(lm->weight_ctx, GGML_TYPE_F32, D);
         blk.ln2_w = ggml_new_tensor_1d(lm->weight_ctx, GGML_TYPE_F32, D);
         uploads.emplace_back(blk.ln1_w, std::move(ln1w));
@@ -453,7 +457,7 @@ MgCharLM * mg_charlm_create(const MgCharLMConfig * cfg, const MgTensorView * ten
             uploads.emplace_back(blk.fc_gate_w, std::move(w_fc_gate));
         }
         blk.fc1_w = new_2d_matmul_w(q_d, D, F);
-        blk.fc2_w = new_2d_matmul_w(q_ffn, F, D);
+        blk.fc2_w = new_2d_matmul_w(q_ffn_layer, F, D);
         uploads.emplace_back(blk.qkv_w, std::move(w_qkv));
         uploads.emplace_back(blk.proj_w, std::move(w_proj));
         uploads.emplace_back(blk.fc1_w, std::move(w_fc1));
@@ -526,7 +530,7 @@ int32_t mg_charlm_prefill_prefix(MgCharLM * lm, const int32_t * prefix_ids, size
         for (int32_t c = r + 1; c < P; ++c) mask[(size_t)r * P + c] = -INFINITY;
     }
 
-    ggml_init_params gp{ggml_tensor_overhead() * ((size_t)L * 44 + 32) + ggml_graph_overhead(), nullptr, true};
+    ggml_init_params gp{ggml_tensor_overhead() * ((size_t)L * 96 + 128) + ggml_graph_overhead_custom((size_t)L * 96 + 128, false), nullptr, true};
     ggml_context * ctx = ggml_init(gp);
     ggml_tensor * t_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, P);
     ggml_tensor * t_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, P);
@@ -617,7 +621,7 @@ int32_t mg_charlm_eval_dag_forward(
 
     if (prefix_hit && R >= 2 && R < M && lm->cached_dag_len >= R) {
         const int32_t tailM = M - R;
-        ggml_init_params gp{ggml_tensor_overhead() * ((size_t)L * 52 + 48) + ggml_graph_overhead(), nullptr, true};
+        ggml_init_params gp{ggml_tensor_overhead() * ((size_t)L * 96 + 128) + ggml_graph_overhead_custom((size_t)L * 96 + 128, false), nullptr, true};
         ggml_context * ctx = ggml_init(gp);
         ggml_tensor * t_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, tailM);
         ggml_tensor * t_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, tailM);
@@ -713,7 +717,7 @@ int32_t mg_charlm_eval_dag_forward(
     }
 
     if (prefix_hit) {
-        ggml_init_params gp{ggml_tensor_overhead() * ((size_t)L * 48 + 48) + ggml_graph_overhead(), nullptr, true};
+        ggml_init_params gp{ggml_tensor_overhead() * ((size_t)L * 96 + 128) + ggml_graph_overhead_custom((size_t)L * 96 + 128, false), nullptr, true};
         ggml_context * ctx = ggml_init(gp);
         ggml_tensor * t_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);
         ggml_tensor * t_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);
@@ -792,7 +796,7 @@ int32_t mg_charlm_eval_dag_forward(
     for (int32_t p = 0; p < P; ++p) pos[p] = p;
     std::memcpy(pos.data() + P, dag_pos, (size_t)M * sizeof(int32_t));
 
-    ggml_init_params gp{ggml_tensor_overhead() * ((size_t)L * 44 + 48) + ggml_graph_overhead(), nullptr, true};
+    ggml_init_params gp{ggml_tensor_overhead() * ((size_t)L * 96 + 128) + ggml_graph_overhead_custom((size_t)L * 96 + 128, false), nullptr, true};
     ggml_context * ctx = ggml_init(gp);
     ggml_tensor * t_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
     ggml_tensor * t_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
@@ -904,7 +908,7 @@ int32_t mg_charlm_eval_dag_reverse(
     dedup_query_rows(T, q_rows, n_queries, unique_rows, local_rows);
     const int32_t U = (int32_t)unique_rows.size();
 
-    ggml_init_params gp{ggml_tensor_overhead() * ((size_t)L * 40 + 48) + ggml_graph_overhead(), nullptr, true};
+    ggml_init_params gp{ggml_tensor_overhead() * ((size_t)L * 96 + 128) + ggml_graph_overhead_custom((size_t)L * 96 + 128, false), nullptr, true};
     ggml_context * ctx = ggml_init(gp);
     ggml_tensor * t_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
     ggml_tensor * t_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
@@ -1030,7 +1034,7 @@ int32_t mg_charlm_exact_forward(
         }
     }
 
-    ggml_init_params gp{ggml_tensor_overhead() * ((size_t)L * 48 + 48) + ggml_graph_overhead(), nullptr, true};
+    ggml_init_params gp{ggml_tensor_overhead() * ((size_t)L * 96 + 128) + ggml_graph_overhead_custom((size_t)L * 96 + 128, false), nullptr, true};
     ggml_context * ctx = ggml_init(gp);
     ggml_tensor * t_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);
     ggml_tensor * t_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);
@@ -1158,7 +1162,7 @@ int32_t mg_charlm_exact_reverse(
         }
     }
 
-    ggml_init_params gp{ggml_tensor_overhead() * ((size_t)L * 40 + 48) + ggml_graph_overhead(), nullptr, true};
+    ggml_init_params gp{ggml_tensor_overhead() * ((size_t)L * 96 + 128) + ggml_graph_overhead_custom((size_t)L * 96 + 128, false), nullptr, true};
     ggml_context * ctx = ggml_init(gp);
     ggml_tensor * t_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);
     ggml_tensor * t_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);

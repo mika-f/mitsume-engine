@@ -36,6 +36,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::brackets;
 use crate::english_numbers;
 use crate::english::{self, EnglishLexicon, Kind, Node};
 use crate::error::{Error, Result};
@@ -46,7 +47,7 @@ use crate::kbest::{best_through_in, kbest_span, path_score, search, span_values,
 use crate::lexicon::{Edge, Lexicon, KIND_DICT, KIND_PASS, KIND_SUDACHI, NO_RANK};
 use crate::prune::{self, PruneConfig, PrunedDag};
 use crate::style::{self, Style};
-use crate::romaji::{hira_to_kata, reading_of, Chunk};
+use crate::romaji::{hira_to_kata, reading_of, Chunk, RomajiTable};
 use crate::self_cond;
 use crate::user_lexicon::{self, Scoring, UserLexicon};
 
@@ -171,6 +172,10 @@ pub const WIDTH_MARGIN: f32 = 1.0;
 /// spelling (a share of e^-10): chosen by the user only.
 const ENGLISH_NUMBER_MARGIN: f32 = 10.0;
 
+/// Synthesized bracket/symbol alternatives sit this far below #1 (a share of e^-10), keeping #1 confident (no spurious
+/// Ghost Ruby) while letting the user pick any alternative from the candidate list in curated order.
+const SYMBOL_ALT_MARGIN: f32 = 10.0;
+
 /// Where the last conversion's time went (`Engine::last_timing`), for profiling: the engine's own parts and the time
 /// inside the backend's calls.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -285,6 +290,8 @@ pub struct Conversion {
     segments: Vec<Segment>,
     /// The segment range whose candidates were offered last, and their prefix/tail paths.
     offered: Option<OfferedSpan>,
+    /// Unmatched opening brackets from the left context before this conversion (reset on newline).
+    context_brackets: brackets::BracketStack,
 }
 
 impl Conversion {
@@ -459,12 +466,230 @@ impl Conversion {
         } else {
             units(&prefix, &self.starts, &self.ends)
         };
+        let old_single_open = if first == last {
+            let text = self.text(&self.segments[first].edges);
+            let mut chars = text.chars();
+            chars.next().filter(|&c| chars.next().is_none() && brackets::open_to_close(c).is_some())
+        } else {
+            None
+        };
         let new_last = first + replacement.len() - 1;
         self.segments.splice(first..=last, replacement);
         if let Some(o) = &mut self.offered {
             o.last = new_last;
         }
+        if let Some(old_open) = old_single_open {
+            if first == new_last {
+                let text = self.text(&self.segments[first].edges);
+                let mut chars = text.chars();
+                if let Some(new_open) = chars.next().filter(|&c| chars.next().is_none() && brackets::open_to_close(c).is_some()) {
+                    self.sync_matching_closing_bracket(first, old_open, new_open);
+                }
+            }
+        }
         Ok(&self.segments)
+    }
+
+    /// Ensures a single-span symbol/bracket edge `(start, end, surface)` exists in the conversion's lattice, reusing an
+    /// existing edge if present or synthesizing one after `self.usual` (so `committed()` does not feed it to `History`).
+    fn ensure_symbol_edge(&mut self, start: usize, end: usize, template_edge: u32, surface: &str, phi_score: f32) -> u32 {
+        if let Some(edge) = (0..self.surfaces.len()).find(|&e| {
+            self.starts[e] as usize == start && self.ends[e] as usize == end && self.surfaces[e] == surface
+        }) {
+            return edge as u32;
+        }
+        let left = self.left_row(template_edge);
+        let right = self.right_row(template_edge);
+        self.starts.push(start as u16);
+        self.ends.push(end as u16);
+        self.surfaces.push(surface.to_string());
+        self.phi.push(phi_score);
+        self.left.extend_from_slice(&left);
+        self.right.extend_from_slice(&right);
+        self.user.push(false);
+        self.pass_only.push(false);
+        self.mozc_rank.push(NO_RANK);
+        self.sudachi_rank.push(NO_RANK);
+        if !self.bonus.is_empty() {
+            self.bonus.push(0.0);
+        }
+        if !self.saved_bonus.is_empty() {
+            self.saved_bonus.push(0.0);
+        }
+        if !self.style_sensitive.is_empty() {
+            self.style_sensitive.push(false);
+        }
+        if !self.words.is_empty() {
+            self.words.push(false);
+        }
+        (self.surfaces.len() - 1) as u32
+    }
+
+    fn whole_reading_span(&self, start: usize, end: usize) -> Option<(usize, usize)> {
+        let whole = |p: usize| self.reading_positions.get(p).is_none_or(|&(before, after)| before == after);
+        if !whole(start) || !whole(end) {
+            return None;
+        }
+        Some(self.reading_span(start, end))
+    }
+
+    /// Bracket stack immediately before segment `index`, combining `context_brackets` with preceding segments' text.
+    fn brackets_before_segment(&self, index: usize) -> brackets::BracketStack {
+        let mut stack = self.context_brackets.clone();
+        for seg in self.segments.iter().take(index) {
+            for &e in &seg.edges {
+                stack.push_str(&self.surfaces[e as usize]);
+            }
+        }
+        stack
+    }
+
+    /// Rewrites closing-bracket edges (`」` / `）`) in every whole candidate to match the innermost unmatched opening
+    /// bracket from `context_brackets` and earlier edges in the candidate's own path.
+    fn rewrite_closing_brackets(&mut self) {
+        if self.candidates.is_empty() || !self.reading.contains(['」', '）']) {
+            return;
+        }
+        let reading_chars: Vec<char> = self.reading.chars().collect();
+        let mut candidates = std::mem::take(&mut self.candidates);
+        let mut any_changed = false;
+        for cand in &mut candidates {
+            let mut stack = self.context_brackets.clone();
+            let mut new_path = Vec::with_capacity(cand.path.len());
+            let mut changed = false;
+            for &e in &cand.path {
+                let eu = e as usize;
+                let (s, t) = (self.starts[eu] as usize, self.ends[eu] as usize);
+                let inferred = self.whole_reading_span(s, t).and_then(|(rs, re)| {
+                    if re != rs + 1 {
+                        return None;
+                    }
+                    let rc = *reading_chars.get(rs)?;
+                    let mut surf_chars = self.surfaces[eu].chars();
+                    let sc = surf_chars.next()?;
+                    if surf_chars.next().is_some() || sc != rc {
+                        return None;
+                    }
+                    stack.expected_close_for(rc).filter(|&close| close != rc)
+                });
+                if let Some(close) = inferred {
+                    let phi = self.phi[eu] + SYMBOL_ALT_MARGIN;
+                    let edge = self.ensure_symbol_edge(s, t, e, &close.to_string(), phi);
+                    new_path.push(edge);
+                    stack.push_char(close);
+                    changed = true;
+                } else {
+                    new_path.push(e);
+                    stack.push_str(&self.surfaces[eu]);
+                }
+            }
+            if changed {
+                cand.text = self.text(&new_path);
+                cand.path = new_path;
+                any_changed = true;
+            }
+        }
+        if any_changed {
+            let mut seen = FxHashSet::default();
+            candidates.retain(|c| seen.insert(c.text.clone()));
+        }
+        self.candidates = candidates;
+    }
+
+    /// When segment `open_seg` changes from `old_open` to `new_open`, updates its matching closing-bracket segment
+    /// later in `self.segments` (respecting nested brackets) to `open_to_close(new_open)`.
+    fn sync_matching_closing_bracket(&mut self, open_seg: usize, old_open: char, new_open: char) {
+        let (Some(old_close), Some(new_close)) = (brackets::open_to_close(old_open), brackets::open_to_close(new_open))
+        else {
+            return;
+        };
+        if old_close == new_close {
+            return;
+        }
+        let reading_chars: Vec<char> = self.reading.chars().collect();
+        let mut depth: usize = 0;
+        for j in (open_seg + 1)..self.segments.len() {
+            let seg_text = self.text(&self.segments[j].edges);
+            let mut chars = seg_text.chars();
+            let first_ch = chars.next();
+            let is_single = first_ch.is_some() && chars.next().is_none();
+            if is_single {
+                let ch = first_ch.unwrap();
+                if brackets::close_to_open(ch).is_some() {
+                    if depth == 0 {
+                        let (s, t) = (self.segments[j].start, self.segments[j].end);
+                        let reading_is_close = self.whole_reading_span(s, t).is_some_and(|(rs, re)| {
+                            re == rs + 1 && matches!(reading_chars.get(rs), Some('」' | '）'))
+                        });
+                        if (ch == old_close || reading_is_close) && !self.segments[j].edges.is_empty() {
+                            let template = self.segments[j].edges[0];
+                            let phi = self.phi[template as usize];
+                            let edge = self.ensure_symbol_edge(s, t, template, &new_close.to_string(), phi);
+                            self.segments[j].edges = vec![edge];
+                        }
+                        break;
+                    }
+                    depth -= 1;
+                } else if brackets::open_to_close(ch).is_some() {
+                    depth += 1;
+                }
+            } else {
+                for ch in seg_text.chars() {
+                    if brackets::open_to_close(ch).is_some() {
+                        depth += 1;
+                    } else if brackets::close_to_open(ch).is_some() {
+                        if depth == 0 {
+                            return;
+                        }
+                        depth -= 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Synthesizes curated bracket/symbol expansion edges for a single-character symbol segment, ordered with any
+    /// context-inferred closing bracket first. Returns `(ordered_edges, inferred_close)`.
+    fn symbol_expansion_edges(&mut self, segment: &Segment, first_seg: usize) -> (Vec<u32>, Option<char>) {
+        if segment.edges.is_empty() {
+            return (Vec::new(), None);
+        }
+        let Some((rs, re)) = self.whole_reading_span(segment.start, segment.end) else {
+            return (Vec::new(), None);
+        };
+        if re != rs + 1 {
+            return (Vec::new(), None);
+        }
+        let reading: String = self.reading.chars().skip(rs).take(1).collect();
+        let Some(mut list) = brackets::symbol_candidates(&reading) else {
+            return (Vec::new(), None);
+        };
+        let reading_char = reading.chars().next().unwrap();
+        let inferred = self.brackets_before_segment(first_seg).expected_close_for(reading_char);
+        if let Some(close) = inferred {
+            let close_str = close.to_string();
+            list.retain(|s| s != &close_str);
+            list.insert(0, close_str);
+            if close != reading_char {
+                let raw = reading_char.to_string();
+                list.retain(|s| s != &raw);
+                list.insert(1, raw);
+            }
+        }
+        let template = segment.edges[0];
+        let own_phi = self.phi[template as usize];
+        let edges = list
+            .into_iter()
+            .map(|text| {
+                let phi = if inferred.is_some_and(|c| text.len() == c.len_utf8() && text.starts_with(c)) {
+                    own_phi + SYMBOL_ALT_MARGIN
+                } else {
+                    own_phi - SYMBOL_ALT_MARGIN
+                };
+                self.ensure_symbol_edge(segment.start, segment.end, template, &text, phi)
+            })
+            .collect();
+        (edges, inferred)
     }
 
     /// The edges that spell `segment` in digits, if it reads a number in English: the lattice's, or else new ones
@@ -554,6 +779,8 @@ pub struct Engine<B> {
     backend: B,
     config: EngineConfig,
     english: Option<EnglishLexicon>,
+    /// Custom UTF-8 romaji table; `None` uses `RomajiTable::default_table()`.
+    romaji: Option<RomajiTable>,
     /// The user's words (empty until given).
     user: UserLexicon,
     /// What the user committed (empty until given or learned).
@@ -584,7 +811,7 @@ impl<B: Backend> Engine<B> {
                 "the backend's rank is {rank}, its intermediate bos and eos are {} and {} long",
                 backend.inter_bos().len(), backend.inter_eos().len())));
         }
-        Ok(Engine { lexicon, vocab, backend, config, english: None, user: UserLexicon::new(), history: History::new(),
+        Ok(Engine { lexicon, vocab, backend, config, english: None, romaji: None, user: UserLexicon::new(), history: History::new(),
                     input_history: InputHistory::new(), history_items: None, user_now: None, timing: Timing::default() })
     }
 
@@ -595,6 +822,22 @@ impl<B: Backend> Engine<B> {
 
     pub fn english(&self) -> Option<&EnglishLexicon> {
         self.english.as_ref()
+    }
+
+    /// Replaces the engine's romaji table (used by `compose_romaji` and English-word bridge re-composition in
+    /// `open_keys`).
+    pub fn set_romaji_table(&mut self, table: RomajiTable) {
+        self.romaji = Some(table);
+    }
+
+    /// Restores the built-in default romaji table.
+    pub fn reset_romaji_table(&mut self) {
+        self.romaji = None;
+    }
+
+    /// The active romaji table (custom if set, else the built-in default).
+    pub fn romaji_table(&self) -> &RomajiTable {
+        self.romaji.as_ref().unwrap_or_else(|| RomajiTable::default_table())
     }
 
     /// The user's words, in place of the ones the engine had. They are in every conversion from now on: registering
@@ -953,12 +1196,14 @@ impl<B: Backend> Engine<B> {
             return Err(invalid("the chunks must cover the keys in order, each with its kana"));
         }
         let reading = reading_of(chunks);
-        // ( ) ! ? typed as one key each: only the table's full-width form
+        // ( ) ! ? typed as one key each mapping to their default full-width form
         let mut half = Vec::new();
         let mut position = 0;
         for chunk in chunks {
             let length = chunk.kana.chars().count();
-            if chunk.end - chunk.start == 1 && length == 1 && FULL_WIDTH_KEYS.iter().any(|(key, _)| *key == keys[chunk.start]) {
+            if chunk.end - chunk.start == 1 && length == 1
+                && FULL_WIDTH_KEYS.iter().any(|&(key, full)| key == keys[chunk.start] && chunk.kana.chars().next() == Some(full))
+            {
                 half.push((position, keys[chunk.start]));
             }
             position += length;
@@ -971,8 +1216,9 @@ impl<B: Backend> Engine<B> {
             return Ok(conversion);
         }
         let overlay = self.user.english_overlay();
-        let special = english::special_edges(&keys, chunks, self.lexicon.dictionary(), english,
-                                             (!self.user.is_empty()).then_some(&overlay));
+        let romaji = self.romaji_table();
+        let special = english::special_edges_with_table(&keys, chunks, self.lexicon.dictionary(), english,
+                                                        (!self.user.is_empty()).then_some(&overlay), romaji);
         let now = self.now();
         let n = conversion.length;
         let reading: Vec<char> = reading.chars().collect();
@@ -1056,6 +1302,7 @@ impl<B: Backend> Engine<B> {
             reading: String::new(), length, rank, k, starts: vec![], ends: vec![], surfaces: vec![], phi: vec![], left: vec![], right: vec![],
             words: vec![], user: vec![], pass_only: vec![], mozc_rank: vec![], sudachi_rank: vec![], bonus: vec![], saved_bonus: vec![], style_sensitive: vec![], width: vec![], usual: 0, reading_positions: vec![],
             candidates: vec![], pruned_dag: None, fused_marginals: None, segments: vec![], offered: None,
+            context_brackets: brackets::BracketStack::from_context(context),
         };
         if length == 0 || k == 0 {
             return Ok(conversion);
@@ -1156,6 +1403,7 @@ impl<B: Backend> Engine<B> {
         let (tops, user_texts, pruned_dag) = self.top(&conversion, clean, through);
         conversion.pruned_dag = Some(pruned_dag);
         conversion.candidates = rank(&conversion, tops, &user_texts);
+        conversion.rewrite_closing_brackets();
         self.timing.search = start.elapsed();
         Ok(conversion)
     }
@@ -1323,6 +1571,47 @@ impl<B: Backend> Engine<B> {
     /// Runs exact K-best Semi-Markov DP directly over the pruned DAG (no K-best beam truncation before LM),
     /// updates `conversion.candidates` (preserving user-word & English candidates and explicit writing-style
     /// preferences), and returns the updated top `k` candidates.
+    /// Raw Pruner CRF path score (`bos + sum(phi) + sum(trans) + eos`) for a lattice edge path.
+    /// Used by decoupled Tier-3 exact verification (`F_exact + lambda * P_CRF`) to avoid
+    /// double-counting approximate `F_DAG` scores during final reranking.
+    pub fn crf_path_score(&self, conversion: &Conversion, path: &[u32]) -> f32 {
+        if path.is_empty() {
+            return 0.0;
+        }
+        let dim = conversion.rank;
+        if dim == 0 {
+            return 0.0;
+        }
+        let scale = 1.0 / (dim as f32).sqrt();
+        let (bos_vec, eos_vec) = (self.backend.bos(), self.backend.eos());
+        let dot = crate::kbest::dot;
+        let first = path[0] as usize;
+        if first >= conversion.phi.len() {
+            return 0.0;
+        }
+        let mut score = dot(&conversion.right[first * dim..(first + 1) * dim], bos_vec) * scale;
+        for (idx, &edge_u32) in path.iter().enumerate() {
+            let e = edge_u32 as usize;
+            if e >= conversion.phi.len() {
+                return 0.0;
+            }
+            score += conversion.phi[e];
+            if idx + 1 < path.len() {
+                let next = path[idx + 1] as usize;
+                if next >= conversion.phi.len() {
+                    return 0.0;
+                }
+                score += dot(
+                    &conversion.left[e * dim..(e + 1) * dim],
+                    &conversion.right[next * dim..(next + 1) * dim],
+                ) * scale;
+            }
+        }
+        let last = *path.last().unwrap() as usize;
+        score += dot(&conversion.left[last * dim..(last + 1) * dim], eos_vec) * scale;
+        score
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn fuse_dag_lm(&self, conversion: &mut Conversion, lm_bos: &[f32], lm_unary: &[f32], lm_eos: &[f32],
                        trans_from: &[u32], trans_to: &[u32], trans_score: &[f32], pruner_weight: f32, k: usize)
@@ -1628,6 +1917,7 @@ impl<B: Backend> Engine<B> {
 
         if !out.is_empty() {
             conversion.candidates = rank(conversion, out, &user_texts);
+            conversion.rewrite_closing_brackets();
         }
         Ok(conversion.candidates.clone())
     }
@@ -1694,6 +1984,7 @@ impl<B: Backend> Engine<B> {
             .collect();
         let combined = Segment { start, end, edges: current_edges };
         let digits = conversion.english_number_edges(&combined);
+        let (symbol_edges, inferred_close) = conversion.symbol_expansion_edges(&combined, first);
         let c = &*conversion;
         let first_vec = match first {
             0 => self.backend.bos().to_vec(),
@@ -1749,16 +2040,67 @@ impl<B: Backend> Engine<B> {
                 full_tops.push((text.clone(), score, vec![edge]));
             }
         }
+        let mut symbol_order: FxHashMap<String, usize> = FxHashMap::default();
+        for (rank_idx, &edge) in symbol_edges.iter().enumerate() {
+            let text = &c.surfaces[edge as usize];
+            symbol_order.entry(text.clone()).or_insert(rank_idx);
+            if !full_tops.iter().any(|(other, _, _)| other == text) {
+                let score = path_score(&c.phi, &c.left, &c.right, c.rank, &first_vec, &last_vec, &[edge]);
+                full_tops.push((text.clone(), score, vec![edge]));
+            }
+        }
 
         let mut candidates = rank(c, full_tops, &FxHashSet::default());
-        // Invariant #1 anchor for this span: the spelling chosen by the whole-sentence top-1 candidate over `start..end`
-        // (falling back to the span's highest CRF-scoring candidate if resized to a new boundary). Never depends on
-        // `current`, so stepping through candidates never re-orders the list or shifts indices.
-        let anchor_top = c
-            .candidates
-            .first()
-            .and_then(|c0| span_text_in_path(c, &c0.path, start, end))
+        // Invariant #1 anchor for this span: the inferred closing bracket when active, else the spelling chosen by the
+        // whole-sentence top-1 candidate over `start..end` (falling back to the span's highest CRF-scoring candidate if
+        // resized to a new boundary). Never depends on `current`, so stepping through candidates never re-orders the
+        // list or shifts indices.
+        let anchor_top = inferred_close
+            .map(|ch| ch.to_string())
+            .or_else(|| {
+                c.candidates
+                    .first()
+                    .and_then(|c0| span_text_in_path(c, &c0.path, start, end))
+            })
             .or_else(|| candidates.first().map(|cand| cand.text.clone()));
+        let has_bonus = |path: &[u32]| -> bool {
+            path.iter().any(|&e| c.saved_bonus.get(e as usize).copied().unwrap_or(0.0) > 0.0)
+        };
+        let tier1_bucket = |cand: &Candidate| -> u8 {
+            if anchor_top.as_deref() == Some(cand.text.as_str()) || cand.user || has_bonus(&cand.path) {
+                0
+            } else if symbol_order.contains_key(&cand.text) {
+                1
+            } else if digit_texts.contains(&cand.text) {
+                3
+            } else if kana_scripts.contains(&cand.text) {
+                2
+            } else {
+                1
+            }
+        };
+        let sort_tier1 = |list: &mut [Candidate]| {
+            list.sort_by(|a, b| {
+                let ba = tier1_bucket(a);
+                let bb = tier1_bucket(b);
+                ba.cmp(&bb).then_with(|| match ba {
+                    0 => (anchor_top.as_deref() == Some(b.text.as_str()))
+                        .cmp(&(anchor_top.as_deref() == Some(a.text.as_str())))
+                        .then_with(|| b.score.total_cmp(&a.score)),
+                    2 | 3 => b.score.total_cmp(&a.score),
+                    _ => match (symbol_order.get(&a.text), symbol_order.get(&b.text)) {
+                        (Some(ia), Some(ib)) => ia.cmp(ib),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => a.text.cmp(&b.text),
+                    },
+                })
+            });
+        };
+        // For symbol/bracket spans, apply curated symbol order before `k` truncation so top brackets/widths are kept.
+        if !symbol_order.is_empty() {
+            sort_tier1(&mut candidates);
+        }
         // Truncate by CRF score first when `k > 0` (preserving `current`, `anchor_top`, and English-number digits) so
         // live conversion softmax shares and Ghost Ruby always see the top-scoring candidates before lexicographical
         // display ordering.
@@ -1799,31 +2141,7 @@ impl<B: Backend> Engine<B> {
             }
             candidates = kept;
         }
-        let has_bonus = |path: &[u32]| -> bool {
-            path.iter().any(|&e| c.saved_bonus.get(e as usize).copied().unwrap_or(0.0) > 0.0)
-        };
-        let tier1_bucket = |cand: &Candidate| -> u8 {
-            if anchor_top.as_deref() == Some(cand.text.as_str()) || cand.user || has_bonus(&cand.path) {
-                0
-            } else if digit_texts.contains(&cand.text) {
-                3
-            } else if kana_scripts.contains(&cand.text) {
-                2
-            } else {
-                1
-            }
-        };
-        candidates.sort_by(|a, b| {
-            let ba = tier1_bucket(a);
-            let bb = tier1_bucket(b);
-            ba.cmp(&bb).then_with(|| match ba {
-                0 => (anchor_top.as_deref() == Some(b.text.as_str()))
-                    .cmp(&(anchor_top.as_deref() == Some(a.text.as_str())))
-                    .then_with(|| b.score.total_cmp(&a.score)),
-                2 | 3 => b.score.total_cmp(&a.score),
-                _ => a.text.cmp(&b.text),
-            })
-        });
+        sort_tier1(&mut candidates);
         let mut offered_items: Vec<OfferedItem> = candidates
             .iter()
             .map(|cand| OfferedItem { prefix: cand.path.clone(), tail: Vec::new() })
@@ -2877,5 +3195,135 @@ mod tests {
         let hodo_kanji = tail_offered.iter().position(|c| !c.partial && c.text == "程").unwrap();
         conversion.choose(1, hodo_kanji).unwrap();
         assert_eq!(texts(&conversion), [(0, 2, "なる".into()), (2, 4, "程".into())]);
+    }
+
+    #[test]
+    fn opening_bracket_expands_curated_candidates_and_both_widths() {
+        let mut engine = engine();
+        let mut conv = engine.open("", "「", 5).unwrap();
+        assert_eq!(conv.candidates()[0].text, "「");
+        conv.split(0).unwrap();
+        let offered: Vec<String> = engine
+            .segment_candidates(&mut conv, 0, 0)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        assert_eq!(&offered[..5], ["「", "『", "【", "“", "（"]);
+        assert!(offered.contains(&"［".to_string()));
+        assert!(offered.contains(&"[".to_string()));
+        assert!(offered.contains(&"(".to_string()));
+        assert!(offered.contains(&"｢".to_string()));
+
+        // Selecting 【 works cleanly
+        let idx = offered.iter().position(|t| t == "【").unwrap();
+        conv.choose(0, idx).unwrap();
+        assert_eq!(texts(&conv), [(0, 1, "【".into())]);
+    }
+
+    #[test]
+    fn closing_bracket_infers_from_context_and_nested_stacks() {
+        let mut engine = engine();
+        // Committed left context with unclosed 【 -> infers 】
+        let mut conv = engine.open("【お知らせ", "」", 5).unwrap();
+        assert_eq!(conv.candidates()[0].text, "】");
+        conv.split(0).unwrap();
+        let offered: Vec<String> = engine
+            .segment_candidates(&mut conv, 0, 0)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        assert_eq!(&offered[..4], ["】", "」", "』", "”"]);
+
+        // Nested quotes: 「彼は『すごい + 」 -> 』
+        let conv_nested = engine.open("「彼は『すごい", "」", 5).unwrap();
+        assert_eq!(conv_nested.candidates()[0].text, "』");
+        // After closing inner 『』: 「彼は『すごい』と言った + 」 -> 」
+        let conv_outer = engine.open("「彼は『すごい』と言った", "」", 5).unwrap();
+        assert_eq!(conv_outer.candidates()[0].text, "」");
+        // Smart double quote: “AI + 」 -> ”
+        let conv_quote = engine.open("“AI", "」", 5).unwrap();
+        assert_eq!(conv_quote.candidates()[0].text, "”");
+        // Newline resets unclosed bracket stack
+        let conv_nl = engine.open("【古い見出し\n本文", "」", 5).unwrap();
+        assert_eq!(conv_nl.candidates()[0].text, "」");
+
+        // In-conversion closing inference: 『かんじ」 -> 『漢字』
+        let conv_inline = engine.open("", "『かんじ」", 5).unwrap();
+        assert_eq!(conv_inline.candidates()[0].text, "『漢字』");
+
+        // History must not learn inferred closing brackets
+        let committed = conv.committed(None).unwrap();
+        assert!(committed.is_empty(), "synthesized bracket edge should not enter committed history: {committed:?}");
+        engine
+            .commit("」", &[Committed { start: 0, end: 1, surface: "】".into(), chosen: true }], Some(100))
+            .unwrap();
+        let (_, _, bonuses) = engine.history_bonuses("」");
+        assert!(bonuses.iter().all(|&b| b == 0.0), "bracket reading must not be learned in history");
+    }
+
+    #[test]
+    fn editing_opening_bracket_syncs_matching_closing_bracket_with_nesting() {
+        let mut engine = engine();
+        // Simple pair: 「かんじ」 -> change 「 to 【 -> 【漢字】
+        let mut conv = engine.open("", "「かんじ」", 5).unwrap();
+        assert_eq!(conv.candidates()[0].text, "「漢字」");
+        conv.split(0).unwrap();
+        let open_cands = engine.segment_candidates(&mut conv, 0, 0).unwrap();
+        let idx_lenti = open_cands.iter().position(|c| c.text == "【").unwrap();
+        let idx_double = open_cands.iter().position(|c| c.text == "『").unwrap();
+        let idx_quote = open_cands.iter().position(|c| c.text == "“").unwrap();
+
+        conv.choose(0, idx_lenti).unwrap();
+        assert_eq!(texts(&conv), [(0, 1, "【".into()), (1, 4, "漢字".into()), (4, 5, "】".into())]);
+        // Stepping again in the same offered list continues syncing
+        conv.choose(0, idx_double).unwrap();
+        assert_eq!(texts(&conv), [(0, 1, "『".into()), (1, 4, "漢字".into()), (4, 5, "』".into())]);
+        conv.choose(0, idx_quote).unwrap();
+        assert_eq!(texts(&conv), [(0, 1, "“".into()), (1, 4, "漢字".into()), (4, 5, "”".into())]);
+
+        // Nested pair: 「かんじ「へんかん」」 -> changing outer 「 to 【 updates ONLY the outer 」
+        let mut nested = engine.open("", "「かんじ「へんかん」」", 5).unwrap();
+        nested.split(0).unwrap();
+        let outer_cands = engine.segment_candidates(&mut nested, 0, 0).unwrap();
+        let outer_lenti = outer_cands.iter().position(|c| c.text == "【").unwrap();
+        nested.choose(0, outer_lenti).unwrap();
+        let joined: String = nested.segments().iter().map(|s| nested.text(&s.edges)).collect();
+        assert_eq!(joined, "【漢字「変換」】");
+    }
+
+    #[test]
+    fn all_symbols_offer_both_fullwidth_and_halfwidth_candidates() {
+        let mut engine = engine();
+        for (reading, must_have) in [
+            ("！", &["！", "!"][..]),
+            ("？", &["？", "?"][..]),
+            ("（", &["（", "(", "「", "【"][..]),
+            ("）", &["）", ")", "」", "】"][..]),
+            ("、", &["、", "，", ","][..]),
+            ("。", &["。", "．", "."][..]),
+            ("・", &["・", "／", "/"][..]),
+            ("ー", &["ー", "－", "-"][..]),
+            ("〜", &["〜", "～", "~"][..]),
+            ("@", &["@", "＠"][..]),
+            ("+", &["+", "＋"][..]),
+            ("\"", &["\"", "＂", "“", "”"][..]),
+        ] {
+            let mut conv = engine.open("", reading, 5).unwrap();
+            conv.split(0).unwrap();
+            let offered: Vec<String> = engine
+                .segment_candidates(&mut conv, 0, 0)
+                .unwrap()
+                .into_iter()
+                .map(|c| c.text)
+                .collect();
+            for expected in must_have {
+                assert!(
+                    offered.iter().any(|t| t == expected),
+                    "reading {reading:?} missing {expected:?} in {offered:?}"
+                );
+            }
+        }
     }
 }

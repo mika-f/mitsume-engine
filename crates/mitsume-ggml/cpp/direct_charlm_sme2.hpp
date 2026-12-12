@@ -97,6 +97,7 @@ struct Sme2PackedWeight {
 };
 
 struct DirectLMBlock {
+    int32_t ffn_dim = 0;
     std::vector<float> ln1_w, ln1_b;
     std::vector<float> ln2_w, ln2_b;
     Sme2PackedWeight qkv;
@@ -113,6 +114,7 @@ struct DirectSme2CharLM {
     int32_t emb_dim = 0;
     int32_t out_vocab = 0;
     int32_t kv_heads = 0;
+    int32_t max_ffn = 0;
     bool use_rmsnorm = false;
     bool is_swiglu = false;
     std::string backend_label;
@@ -201,7 +203,8 @@ struct DirectSme2CharLM {
             return false;
         }
         use_rmsnorm = (tmap.find("norm.bias") == tmap.end());
-        is_swiglu = (tmap.find("blocks.0.fc_gate.weight") != tmap.end());
+        is_swiglu = (tmap.find("blocks.0.fc_gate.weight") != tmap.end() ||
+                     tmap.find("ffns.0.fc_gate.weight") != tmap.end());
 
         out_vocab = std::min(emb_rows, cfg.output_vocab_size);
         norm_w = view_to_f32(*v_nw);
@@ -240,19 +243,25 @@ struct DirectSme2CharLM {
         // Pack all layer weights + output vocab head ([out_vocab, emb_dim])
         emb_head.pack_nxk_f32(emb_f32.data(), (size_t)out_vocab, (size_t)emb_dim, use_sme2);
 
-        const int32_t F = cfg.ffn;
+        const int32_t F_default = cfg.ffn;
         const int32_t qkv_out = (H + 2 * kv_heads) * hd;
+        max_ffn = 0;
         blocks.resize(L);
         for (int32_t l = 0; l < L; ++l) {
             auto & blk = blocks[l];
             std::vector<float> w_qkv, w_prj, w_fc_gate, w_fc1, w_fc2;
-            if (!load_charlm_layer_f32(tmap, l, D, qkv_out, F,
+            int32_t F = F_default;
+            if (!load_charlm_layer_f32(tmap, l, D, qkv_out, F_default,
                                        cfg.layer_map_len > 0 ? cfg.layer_map : nullptr, cfg.layer_map_len,
-                                       use_rmsnorm, is_swiglu,
+                                       cfg.attn_map_len > 0 ? cfg.attn_map : nullptr, cfg.attn_map_len,
+                                       cfg.ffn_map_len > 0 ? cfg.ffn_map : nullptr, cfg.ffn_map_len,
+                                       use_rmsnorm, is_swiglu, F,
                                        blk.ln1_w, blk.ln1_b, blk.ln2_w, blk.ln2_b,
                                        w_qkv, w_prj, w_fc_gate, w_fc1, w_fc2, err)) {
                 return false;
             }
+            blk.ffn_dim = F;
+            if (F > max_ffn) max_ffn = F;
             blk.qkv.pack_nxk_f32(w_qkv.data(), (size_t)qkv_out, (size_t)D, use_sme2);
             blk.proj.pack_nxk_f32(w_prj.data(), (size_t)D, (size_t)D, use_sme2);
             if (is_swiglu) {
@@ -522,7 +531,7 @@ struct DirectSme2CharLM {
         const int32_t kv_group = H / KV;
         const int32_t hd = D / H;
         const int32_t qkv_stride = (H + 2 * KV) * hd;
-        const int32_t F = cfg.ffn;
+        const int32_t F_max = max_ffn > 0 ? max_ffn : cfg.ffn;
         const int32_t L = cfg.layers;
         const int32_t T_kv = P + R + T;
         const float attn_scale = 1.0f / std::sqrt((float)hd);
@@ -535,8 +544,8 @@ struct DirectSme2CharLM {
         if (qkv_buf.size() < (size_t)T * qkv_stride) qkv_buf.resize((size_t)T * qkv_stride);
         if (attn_buf.size() < td) attn_buf.resize(td);
         if (tmp_d_buf.size() < td) tmp_d_buf.resize(td);
-        if (hid_buf.size() < (size_t)T * F) hid_buf.resize((size_t)T * F);
-        if (is_swiglu && hid2_buf.size() < (size_t)T * 2 * F) hid2_buf.resize((size_t)T * 2 * F);
+        if (hid_buf.size() < (size_t)T * F_max) hid_buf.resize((size_t)T * F_max);
+        if (is_swiglu && hid2_buf.size() < (size_t)T * 2 * F_max) hid2_buf.resize((size_t)T * 2 * F_max);
         if (scores_buf.size() < (size_t)H * T * T_kv) scores_buf.resize((size_t)H * T * T_kv);
         if (has_kv) {
             const size_t kv_sz = (size_t)KV * T_kv * hd;
@@ -817,6 +826,7 @@ struct DirectSme2CharLM {
             });
 
             // 5. FFN: SwiGLU (fused gate+up matmul -> silu(g)*u) or standard GELU(erf), then fc2 + residual add
+            const int32_t F = blk.ffn_dim;
             if (is_swiglu) {
                 blk.fc1.matmul(norm_buf.data(), (size_t)T, hid2_buf.data(), lhs_scratch);
                 auto run_swiglu = [&](int32_t t0, int32_t t1) {

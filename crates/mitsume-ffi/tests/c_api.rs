@@ -748,3 +748,97 @@ fn records_the_input_history_for_a_pruner_that_reads_it() {
         mitsume_engine_close(engine);
     }
 }
+
+#[test]
+fn custom_utf8_romaji_table_ffi() {
+    let (dictionary_path, vocab_path) = files();
+    let config = MitsumeEngineConfig {
+        dictionary_path: dictionary_path.as_ptr(),
+        vocab_path: vocab_path.as_ptr(),
+        english_path: ptr::null(),
+        beam: 0,
+        self_cond: MITSUME_SELF_COND_AUTO,
+    };
+    let mut calls = Calls::default();
+    let raw = backend(&mut calls);
+    let mut engine = ptr::null_mut();
+    unsafe {
+        assert_eq!(mitsume_engine_open(&config, &raw, &mut engine), MITSUME_OK, "{}", last_error());
+        let default_count = mitsume_engine_romaji_rule_count(engine);
+        assert!(default_count > 200);
+        assert_eq!(mitsume_engine_romaji_rule_count(ptr::null()), 0);
+
+        // Set custom rules in memory including 4-byte non-BMP U+1B006 (𛀆) and next_input carry-over
+        let k_yi = CString::new("yi").unwrap();
+        let v_yi = CString::new("𛀆").unwrap();
+        let k_kk = CString::new("kk").unwrap();
+        let v_kk = CString::new("っ").unwrap();
+        let n_kk = CString::new("k").unwrap();
+        let k_ka = CString::new("ka").unwrap();
+        let v_ka = CString::new("か").unwrap();
+        let rules = [
+            MitsumeRomajiRule { keys: k_yi.as_ptr(), output: v_yi.as_ptr(), next_input: ptr::null() },
+            MitsumeRomajiRule { keys: k_kk.as_ptr(), output: v_kk.as_ptr(), next_input: n_kk.as_ptr() },
+            MitsumeRomajiRule { keys: k_ka.as_ptr(), output: v_ka.as_ptr(), next_input: ptr::null() },
+        ];
+        assert_eq!(mitsume_engine_set_romaji_table(engine, rules.as_ptr(), rules.len()), MITSUME_OK, "{}", last_error());
+        assert_eq!(mitsume_engine_romaji_rule_count(engine), 3);
+
+        // Compose UTF-8 keys through FFI
+        let typed = CString::new("yikka").unwrap();
+        let mut composed = MitsumeChunkList { items: ptr::null_mut(), count: 0 };
+        assert_eq!(mitsume_engine_compose_romaji(engine, typed.as_ptr(), &mut composed), MITSUME_OK, "{}", last_error());
+        assert_eq!(composed.count, 3);
+        let items = std::slice::from_raw_parts(composed.items, composed.count);
+        let got: Vec<(u32, u32, &str)> = items
+            .iter()
+            .map(|c| (c.start, c.end, CStr::from_ptr(c.kana).to_str().unwrap()))
+            .collect();
+        assert_eq!(got, vec![(0, 2, "𛀆"), (2, 3, "っ"), (3, 5, "か")]);
+
+        // Feed the composed chunks straight into mitsume_conversion_open_keys
+        let open_chunks: Vec<MitsumeChunk> = items
+            .iter()
+            .map(|c| MitsumeChunk { start: c.start, end: c.end, kana: c.kana })
+            .collect();
+        let mut conversion = ptr::null_mut();
+        let mut candidates = MitsumeCandidateList { items: ptr::null_mut(), count: 0 };
+        assert_eq!(
+            mitsume_conversion_open_keys(engine, ptr::null(), typed.as_ptr(), open_chunks.as_ptr(), open_chunks.len(), 5,
+                                         &mut conversion, &mut candidates),
+            MITSUME_OK,
+            "{}",
+            last_error()
+        );
+        assert!(texts(&candidates).contains(&"𛀆っか".to_string()));
+        mitsume_candidate_list_free(&mut candidates);
+        mitsume_conversion_close(conversion);
+        mitsume_chunk_list_free(&mut composed);
+
+        // Set via UTF-8 TSV string (including BOM and `#\t♯`)
+        let tsv = CString::new("\u{FEFF}# comment\nyi\t𛀆\n#\t♯\n").unwrap();
+        assert_eq!(mitsume_engine_set_romaji_table_tsv(engine, tsv.as_ptr()), MITSUME_OK, "{}", last_error());
+        assert_eq!(mitsume_engine_romaji_rule_count(engine), 2);
+
+        // Load from UTF-8 TSV file on disk
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("c_api_romaji_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("romaji_table.tsv");
+        std::fs::write(&file, "# mitsume romaji table 1\nyi\t𛀆\n").unwrap();
+        let path = c_path(&file);
+        assert_eq!(mitsume_engine_load_romaji_table(engine, path.as_ptr()), MITSUME_OK, "{}", last_error());
+        assert_eq!(mitsume_engine_romaji_rule_count(engine), 1);
+
+        // Reset restores built-in defaults
+        assert_eq!(mitsume_engine_reset_romaji_table(engine), MITSUME_OK, "{}", last_error());
+        assert_eq!(mitsume_engine_romaji_rule_count(engine), default_count);
+
+        // Invalid rules are rejected cleanly
+        let bad_empty = CString::new("").unwrap();
+        let bad = [MitsumeRomajiRule { keys: bad_empty.as_ptr(), output: v_yi.as_ptr(), next_input: ptr::null() }];
+        assert_eq!(mitsume_engine_set_romaji_table(engine, bad.as_ptr(), 1), MITSUME_ERROR_INVALID_ARGUMENT);
+
+        mitsume_engine_close(engine);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

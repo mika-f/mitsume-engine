@@ -670,6 +670,9 @@ impl History {
             if unit.surface == unit_reading && !unit_reading.chars().any(is_kana) {
                 continue;   // symbols, digits or letters of the reading as they are: no choice made
             }
+            if crate::brackets::is_bracket_reading(&unit_reading) {
+                continue;   // context-dependent bracket choices must not stick globally in history
+            }
             if registered(&unit_reading, &unit.surface) {
                 returned.push((unit_reading, unit.surface.clone()));
                 continue;

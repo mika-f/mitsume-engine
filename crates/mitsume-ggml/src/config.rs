@@ -68,6 +68,7 @@ pub struct CharLmConfigJson {
     pub layers: i32,
     pub heads: i32,
     pub kv_heads: Option<i32>,
+    #[serde(default)]
     pub ffn: i32,
     pub vocab_size: i32,
     pub max_context: i32,
@@ -76,8 +77,12 @@ pub struct CharLmConfigJson {
     pub weight: Option<f32>,
     pub rev_ctx_weight: Option<f32>,
     pub crf_weight: Option<f32>,
+    pub exact_pruner_weight: Option<f32>,
     pub gate: Option<f32>,
     pub layer_map: Option<Vec<i32>>,
+    pub attn_map: Option<Vec<i32>>,
+    pub ffn_map: Option<Vec<i32>>,
+    pub shared_bidir: Option<bool>,
 }
 
 #[derive(Debug, Clone)]

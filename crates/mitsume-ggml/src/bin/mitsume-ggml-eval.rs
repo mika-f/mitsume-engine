@@ -189,6 +189,11 @@ fn main() {
     if let Some(v) = arg_val("--verify-gate") {
         opts.verify_gate = v.parse().unwrap_or(opts.verify_gate);
     }
+    if let Some(v) = arg_val("--exact-pruner-weight") {
+        if let Ok(x) = v.parse() {
+            opts.exact_pruner_weight = Some(x);
+        }
+    }
     let pool: usize = arg_val("--pool").and_then(|s| s.parse().ok()).unwrap_or(5);
     let limit_items: Option<usize> = arg_val("--limit").and_then(|s| s.parse().ok());
     let live_typing = has_flag("--live-typing");

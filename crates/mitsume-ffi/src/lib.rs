@@ -16,7 +16,7 @@ use mitsume_core::lm_plan::{
 };
 use mitsume_core::prefix_window::PrefixWindow;
 use mitsume_core::pruner_plan::{surface_lengths, surface_word_buckets, EdgeStackPlan};
-use mitsume_core::romaji::Chunk;
+use mitsume_core::romaji::{Chunk, RomajiRule, RomajiTable};
 use mitsume_core::user_lexicon::{Entry, Kind as UserKind, Scoring};
 use mitsume_core::{Backend, Candidate, CharWidth, Committed, Conversion, Engine, EngineConfig, Error, History,
                    HistoryScoring, InputHistory, Inputs, Lexicon, Segment, Style, UserLexicon, Vocab};
@@ -140,6 +140,9 @@ pub const USER_LEXICON_ENV: &str = "MITSUME_USER_LEXICON";
 
 /// The same for a confirmed history file (`mitsume_history_load`'s TSV).
 pub const HISTORY_ENV: &str = "MITSUME_HISTORY";
+
+/// The same for a custom UTF-8 romaji table TSV file (`mitsume_engine_load_romaji_table`).
+pub const ROMAJI_TABLE_ENV: &str = "MITSUME_ROMAJI_TABLE";
 
 /// One committed segment (`mitsume_history_commit`): reading characters [start, end) spelled `surface`, and whether
 /// the user chose that spelling over the engine's first candidate.
@@ -502,6 +505,9 @@ pub unsafe extern "C" fn mitsume_engine_open(config: *const MitsumeEngineConfig,
         }
         if let Some(path) = std::env::var_os(HISTORY_ENV).filter(|p| !p.is_empty()) {
             engine.set_history(History::load(Path::new(&path))?);
+        }
+        if let Some(path) = std::env::var_os(ROMAJI_TABLE_ENV).filter(|p| !p.is_empty()) {
+            engine.set_romaji_table(RomajiTable::load(Path::new(&path))?);
         }
         *out = Box::into_raw(Box::new(MitsumeEngine(engine, ForwardDagCache::default(), PrefixWindow::default())));
         Ok(())
@@ -1956,6 +1962,7 @@ pub unsafe extern "C" fn mitsume_conversion_fuse_three_tier(
             rev_gate: raw_cfg.rev_gate,
             verify_gate: raw_cfg.verify_gate,
             prior_weight: raw_cfg.prior_weight,
+            exact_pruner_weight: None,
             finalist_gap: raw_cfg.finalist_gap,
             max_finalists: raw_cfg.max_finalists as usize,
         };
@@ -2143,4 +2150,159 @@ pub unsafe extern "C" fn mitsume_engine_live_reset(engine: *mut MitsumeEngine) {
     if let Some(e) = engine.as_mut() {
         e.2.clear();
     }
+}
+
+// ---------- Custom UTF-8 Romaji Table FFI ----------
+
+#[repr(C)]
+pub struct MitsumeRomajiRule {
+    pub keys: *const c_char,
+    pub output: *const c_char,
+    pub next_input: *const c_char,
+}
+
+#[repr(C)]
+pub struct MitsumeOwnedChunk {
+    pub start: u32,
+    pub end: u32,
+    pub kana: *mut c_char,
+}
+
+#[repr(C)]
+pub struct MitsumeChunkList {
+    pub items: *mut MitsumeOwnedChunk,
+    pub count: usize,
+}
+
+/// # Safety
+/// `engine` is open; `rules` points to `rule_count` valid `MitsumeRomajiRule` items (or may be NULL when `rule_count == 0`).
+#[no_mangle]
+pub unsafe extern "C" fn mitsume_engine_set_romaji_table(
+    engine: *mut MitsumeEngine,
+    rules: *const MitsumeRomajiRule,
+    rule_count: usize,
+) -> i32 {
+    guard(|| {
+        let engine = engine.as_mut().ok_or_else(|| invalid("engine is NULL"))?;
+        if rules.is_null() && rule_count > 0 {
+            return Err(invalid("rules is NULL"));
+        }
+        let parsed: Vec<RomajiRule> = if rule_count == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(rules, rule_count)
+                .iter()
+                .map(|r| {
+                    let keys = string(r.keys, "rule.keys")?;
+                    let output = string(r.output, "rule.output")?;
+                    let next_input = if r.next_input.is_null() { "" } else { string(r.next_input, "rule.next_input")? };
+                    Ok(RomajiRule::with_next_input(keys, output, next_input))
+                })
+                .collect::<Result<_, Failure>>()?
+        };
+        let table = RomajiTable::from_rules(parsed)?;
+        engine.0.set_romaji_table(table);
+        engine.1.clear();
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `engine` is open; `tsv` is a NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn mitsume_engine_set_romaji_table_tsv(
+    engine: *mut MitsumeEngine,
+    tsv: *const c_char,
+) -> i32 {
+    guard(|| {
+        let engine = engine.as_mut().ok_or_else(|| invalid("engine is NULL"))?;
+        let text = string(tsv, "tsv")?;
+        let table = RomajiTable::from_tsv(text)?;
+        engine.0.set_romaji_table(table);
+        engine.1.clear();
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `engine` is open; `path` is a NUL-terminated UTF-8 path string.
+#[no_mangle]
+pub unsafe extern "C" fn mitsume_engine_load_romaji_table(
+    engine: *mut MitsumeEngine,
+    path: *const c_char,
+) -> i32 {
+    guard(|| {
+        let engine = engine.as_mut().ok_or_else(|| invalid("engine is NULL"))?;
+        let path = string(path, "path")?;
+        let table = RomajiTable::load(Path::new(path))?;
+        engine.0.set_romaji_table(table);
+        engine.1.clear();
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `engine` is open.
+#[no_mangle]
+pub unsafe extern "C" fn mitsume_engine_reset_romaji_table(engine: *mut MitsumeEngine) -> i32 {
+    guard(|| {
+        let engine = engine.as_mut().ok_or_else(|| invalid("engine is NULL"))?;
+        engine.0.reset_romaji_table();
+        engine.1.clear();
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `engine` is NULL or open.
+#[no_mangle]
+pub unsafe extern "C" fn mitsume_engine_romaji_rule_count(engine: *const MitsumeEngine) -> usize {
+    engine.as_ref().map_or(0, |e| e.0.romaji_table().len())
+}
+
+/// # Safety
+/// `engine` is open; `keys` is a NUL-terminated UTF-8 string; `out` is writable.
+#[no_mangle]
+pub unsafe extern "C" fn mitsume_engine_compose_romaji(
+    engine: *const MitsumeEngine,
+    keys: *const c_char,
+    out: *mut MitsumeChunkList,
+) -> i32 {
+    guard(|| {
+        let out = out.as_mut().ok_or_else(|| invalid("out is NULL"))?;
+        *out = MitsumeChunkList { items: ptr::null_mut(), count: 0 };
+        let engine = engine.as_ref().ok_or_else(|| invalid("engine is NULL"))?;
+        let keys: Vec<char> = string(keys, "keys")?.chars().collect();
+        let chunks = engine.0.romaji_table().compose(&keys);
+        if !chunks.is_empty() {
+            let items: Box<[MitsumeOwnedChunk]> = chunks
+                .into_iter()
+                .map(|c| MitsumeOwnedChunk {
+                    start: c.start as u32,
+                    end: c.end as u32,
+                    kana: c_string(&c.kana),
+                })
+                .collect();
+            let count = items.len();
+            *out = MitsumeChunkList { items: Box::into_raw(items).cast(), count };
+        }
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `list` is NULL or was filled by `mitsume_engine_compose_romaji` and not freed yet.
+#[no_mangle]
+pub unsafe extern "C" fn mitsume_chunk_list_free(list: *mut MitsumeChunkList) {
+    let Some(list) = list.as_mut() else { return };
+    if !list.items.is_null() {
+        let items = Box::from_raw(ptr::slice_from_raw_parts_mut(list.items, list.count));
+        for item in items.iter() {
+            if !item.kana.is_null() {
+                drop(CString::from_raw(item.kana));
+            }
+        }
+    }
+    list.items = ptr::null_mut();
+    list.count = 0;
 }

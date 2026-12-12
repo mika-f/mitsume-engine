@@ -77,6 +77,10 @@ typedef struct MgCharLMConfig {
     int32_t n_threads;
     int32_t layer_map_len;
     int32_t layer_map[64];
+    int32_t attn_map_len;
+    int32_t attn_map[64];
+    int32_t ffn_map_len;
+    int32_t ffn_map[64];
 } MgCharLMConfig;
 
 // ---------- Pruner API ----------

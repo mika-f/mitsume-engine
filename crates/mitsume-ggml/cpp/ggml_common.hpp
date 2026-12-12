@@ -214,6 +214,7 @@ struct BackendRunner {
             ggml_backend_sched_alloc_graph(sched, gf);
         } else {
             pinned_cpu_ops.clear();
+            ggml_gallocr_reserve(gallocr, gf);
             ggml_gallocr_alloc_graph(gallocr, gf);
         }
     }
@@ -532,8 +533,13 @@ inline bool load_charlm_layer_f32(
     int32_t F,
     const int32_t * layer_map,
     int32_t layer_map_len,
+    const int32_t * attn_map,
+    int32_t attn_map_len,
+    const int32_t * ffn_map,
+    int32_t ffn_map_len,
     bool use_rmsnorm,
     bool is_swiglu,
+    int32_t & out_ffn,
     std::vector<float> & ln1_w,
     std::vector<float> & ln1_b,
     std::vector<float> & ln2_w,
@@ -554,11 +560,29 @@ inline bool load_charlm_layer_f32(
         return &it->second;
     };
     const std::string std_pfx = "blocks." + std::to_string(l) + ".";
-    const bool is_recursive = (tmap.find(std_pfx + "ln1.weight") == tmap.end() &&
+    const bool is_decoupled = (tmap.find("attns.0.qkv.weight") != tmap.end());
+    const bool is_recursive = (!is_decoupled &&
+                               tmap.find(std_pfx + "ln1.weight") == tmap.end() &&
                                tmap.find("layers." + std::to_string(l) + ".ln1.weight") != tmap.end());
     std::string ln_pfx = std_pfx;
-    std::string blk_pfx = std_pfx;
-    if (is_recursive) {
+    std::string attn_pfx = std_pfx;
+    std::string ffn_pfx = std_pfx;
+    if (is_decoupled) {
+        int32_t n_ua = 0;
+        while (tmap.find("attns." + std::to_string(n_ua) + ".qkv.weight") != tmap.end()) ++n_ua;
+        int32_t n_uf = 0;
+        const std::string f_probe = is_swiglu ? ".fc_gate.weight" : ".fc1.weight";
+        while (tmap.find("ffns." + std::to_string(n_uf) + f_probe) != tmap.end()) ++n_uf;
+        if (n_ua <= 0 || n_uf <= 0) {
+            err = "charlm decoupled model missing attns.0 or ffns.0";
+            return false;
+        }
+        const int32_t ai = (attn_map && l < attn_map_len) ? attn_map[l] : (l % n_ua);
+        const int32_t fi = (ffn_map && l < ffn_map_len) ? ffn_map[l] : (l % n_uf);
+        ln_pfx = "layers." + std::to_string(l) + ".";
+        attn_pfx = "attns." + std::to_string(ai) + ".";
+        ffn_pfx = "ffns." + std::to_string(fi) + ".";
+    } else if (is_recursive) {
         int32_t n_unique = 0;
         while (tmap.find("blocks." + std::to_string(n_unique) + ".qkv.weight") != tmap.end()) {
             ++n_unique;
@@ -569,7 +593,8 @@ inline bool load_charlm_layer_f32(
         }
         const int32_t bi = (layer_map && l < layer_map_len) ? layer_map[l] : (l % n_unique);
         ln_pfx = "layers." + std::to_string(l) + ".";
-        blk_pfx = "blocks." + std::to_string(bi) + ".";
+        attn_pfx = "blocks." + std::to_string(bi) + ".";
+        ffn_pfx = attn_pfx;
     }
     const MgTensorView * v_ln1w = get_req(ln_pfx + "ln1.weight");
     const MgTensorView * v_ln2w = get_req(ln_pfx + "ln2.weight");
@@ -587,37 +612,46 @@ inline bool load_charlm_layer_f32(
         ln2_b.clear();
     }
 
-    if (!load_matrix_f32(tmap, blk_pfx + "qkv",  (int64_t)qkv_out, D, w_qkv,  err) ||
-        !load_matrix_f32(tmap, blk_pfx + "proj", (int64_t)D,       D, w_proj, err)) {
+    // Resolve actual per-layer FFN width (supports heterogeneous per-layer FFN widths!)
+    int32_t F_layer = F;
+    const std::string f_key = ffn_pfx + (is_swiglu ? "fc_gate.weight" : "fc1.weight");
+    auto it_f = tmap.find(f_key);
+    if (it_f != tmap.end() && it_f->second.ndim == 2) {
+        F_layer = (int32_t)it_f->second.shape[0];
+    }
+    out_ffn = F_layer;
+
+    if (!load_matrix_f32(tmap, attn_pfx + "qkv",  (int64_t)qkv_out, D, w_qkv,  err) ||
+        !load_matrix_f32(tmap, attn_pfx + "proj", (int64_t)D,       D, w_proj, err)) {
         return false;
     }
     if (is_swiglu) {
-        if (!load_matrix_f32(tmap, blk_pfx + "fc_gate", (int64_t)F, D, w_fc_gate, err) ||
-            !load_matrix_f32(tmap, blk_pfx + "fc_up",   (int64_t)F, D, w_fc1,     err) ||
-            !load_matrix_f32(tmap, blk_pfx + "fc_down", (int64_t)D, F, w_fc2,     err)) {
+        if (!load_matrix_f32(tmap, ffn_pfx + "fc_gate", (int64_t)F_layer, D, w_fc_gate, err) ||
+            !load_matrix_f32(tmap, ffn_pfx + "fc_up",   (int64_t)F_layer, D, w_fc1,     err) ||
+            !load_matrix_f32(tmap, ffn_pfx + "fc_down", (int64_t)D, F_layer, w_fc2,     err)) {
             return false;
         }
     } else {
         w_fc_gate.clear();
-        if (!load_matrix_f32(tmap, blk_pfx + "fc1", (int64_t)F, D, w_fc1, err) ||
-            !load_matrix_f32(tmap, blk_pfx + "fc2", (int64_t)D, F, w_fc2, err)) {
+        if (!load_matrix_f32(tmap, ffn_pfx + "fc1", (int64_t)F_layer, D, w_fc1, err) ||
+            !load_matrix_f32(tmap, ffn_pfx + "fc2", (int64_t)D, F_layer, w_fc2, err)) {
             return false;
         }
     }
-    if (is_recursive) {
+    if (is_recursive || is_decoupled) {
         if (!apply_optional_lora_f32(tmap, ln_pfx, "qkv",  (int64_t)qkv_out, D, w_qkv,  err) ||
             !apply_optional_lora_f32(tmap, ln_pfx, "proj", (int64_t)D,       D, w_proj, err)) {
             return false;
         }
         if (is_swiglu) {
-            if (!apply_optional_lora_f32(tmap, ln_pfx, "fc_gate", (int64_t)F, D, w_fc_gate, err) ||
-                !apply_optional_lora_f32(tmap, ln_pfx, "fc_up",   (int64_t)F, D, w_fc1,     err) ||
-                !apply_optional_lora_f32(tmap, ln_pfx, "fc_down", (int64_t)D, F, w_fc2,     err)) {
+            if (!apply_optional_lora_f32(tmap, ln_pfx, "fc_gate", (int64_t)F_layer, D, w_fc_gate, err) ||
+                !apply_optional_lora_f32(tmap, ln_pfx, "fc_up",   (int64_t)F_layer, D, w_fc1,     err) ||
+                !apply_optional_lora_f32(tmap, ln_pfx, "fc_down", (int64_t)D, F_layer, w_fc2,     err)) {
                 return false;
             }
         } else {
-            if (!apply_optional_lora_f32(tmap, ln_pfx, "fc1", (int64_t)F, D, w_fc1, err) ||
-                !apply_optional_lora_f32(tmap, ln_pfx, "fc2", (int64_t)D, F, w_fc2, err)) {
+            if (!apply_optional_lora_f32(tmap, ln_pfx, "fc1", (int64_t)F_layer, D, w_fc1, err) ||
+                !apply_optional_lora_f32(tmap, ln_pfx, "fc2", (int64_t)D, F_layer, w_fc2, err)) {
                 return false;
             }
         }

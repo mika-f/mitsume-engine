@@ -73,6 +73,9 @@ pub struct ThreeTierConfig {
     pub rev_gate: f32,
     pub verify_gate: f32,
     pub prior_weight: f32,
+    /// Optional decoupled Pruner CRF weight used directly in Tier-3 exact reranking
+    /// (`F_exact + exact_pruner_weight * P_CRF`) instead of `prior_weight * (F_DAG + pw * P_CRF)`.
+    pub exact_pruner_weight: Option<f32>,
     pub finalist_gap: f32,
     pub max_finalists: usize,
 }
@@ -86,6 +89,7 @@ impl Default for ThreeTierConfig {
             rev_gate: 2.5,
             verify_gate: 4.0,
             prior_weight: 0.15,
+            exact_pruner_weight: None,
             finalist_gap: 6.0,
             max_finalists: 5,
         }
@@ -1365,10 +1369,16 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
         let base_prior = bi_fused[0].score;
         let mut scored: Vec<(usize, f32)> = (0..n)
             .map(|i| {
-                let sc = fwd_lp[i]
-                    + eff_rw * rev_out[i]
-                    + cfg.rc * rev_ctx[i]
-                    + cfg.prior_weight * (bi_fused[i].score - base_prior);
+                let prior_term = if let Some(epw) = cfg.exact_pruner_weight {
+                    if epw == 0.0 || bi_fused[i].path.is_empty() {
+                        0.0
+                    } else {
+                        epw * engine.crf_path_score(conv, &bi_fused[i].path)
+                    }
+                } else {
+                    cfg.prior_weight * (bi_fused[i].score - base_prior)
+                };
+                let sc = fwd_lp[i] + eff_rw * rev_out[i] + cfg.rc * rev_ctx[i] + prior_term;
                 (i, sc)
             })
             .collect();

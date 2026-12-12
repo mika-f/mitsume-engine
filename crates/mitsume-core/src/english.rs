@@ -12,14 +12,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::LazyLock;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::dictionary::Dictionary;
 use crate::error::{Error, Result};
 use crate::lexicon::MAX_SPAN;
-use crate::romaji::{compose, hira_to_kata, reading_of, type_kana, Chunk, TABLE};
+use crate::romaji::{compose, hira_to_kata, reading_of, type_kana, Chunk, RomajiTable};
 
 const FORMAT: &str = "mitsume-english 1";
 const SMALL_KANA: &str = "ぁぃぅぇぉゃゅょゎっヵヶ";
@@ -283,46 +282,15 @@ pub(crate) fn capitalize(text: &str) -> String {
 
 static SMALL_VOWEL: [(char, char); 5] = [('ぁ', 'a'), ('ぃ', 'i'), ('ぅ', 'u'), ('ぇ', 'e'), ('ぉ', 'o')];
 
-/// The vowel each one-kana rule ends in (later, shorter keys win, as the Python dict does).
-static VOWEL: LazyLock<FxHashMap<char, char>> = LazyLock::new(|| {
-    let mut rules: Vec<&(String, String)> = TABLE.rules.iter().collect();
-    rules.sort_by_key(|(keys, _)| std::cmp::Reverse(keys.chars().count())); // stable
-    let mut vowel = FxHashMap::default();
-    for (keys, kana) in rules {
-        let mut chars = kana.chars();
-        let last = keys.chars().last().unwrap();
-        if let (Some(c), None) = (chars.next(), chars.next()) {
-            if !SMALL_KANA.contains(c) && "aiueo".contains(last) {
-                vowel.insert(c, last);
-            }
-        }
-    }
-    vowel.extend([('ゃ', 'a'), ('ゅ', 'u'), ('ょ', 'o')]);
-    vowel.extend(SMALL_VOWEL);
-    vowel
-});
-
-/// Kana + small kana that Japanese spells: the table's combinations, and スィ / ズィ that it lacks.
-static ATTACH: LazyLock<FxHashSet<(char, char)>> = LazyLock::new(|| {
-    let mut attach: FxHashSet<(char, char)> = TABLE.rules.iter()
-        .filter_map(|(_, kana)| {
-            let chars: Vec<char> = kana.chars().collect();
-            (chars.len() == 2 && SMALL_KANA.contains(chars[1])).then(|| (chars[0], chars[1]))
-        })
-        .collect();
-    attach.extend([('す', 'ぃ'), ('ず', 'ぃ')]);
-    attach
-});
-
 /// Does a small kana typed on its own (with l / x) belong to the kana before it: a combination (て + ぃ) or a drawn-out
 /// vowel (さ + ぁ, ー + ぇ)?
-fn attaches(previous: Option<char>, small: char) -> bool {
+fn attaches(table: &RomajiTable, previous: Option<char>, small: char) -> bool {
     let Some(previous) = previous else { return false };
-    if ATTACH.contains(&(previous, small)) {
+    if table.attach().contains(&(previous, small)) {
         return true;
     }
     match SMALL_VOWEL.iter().find(|(s, _)| *s == small) {
-        Some((_, vowel)) => previous == 'ー' || VOWEL.get(&previous) == Some(vowel),
+        Some((_, vowel)) => previous == 'ー' || table.vowel().get(&previous) == Some(vowel),
         None => false,
     }
 }
@@ -330,13 +298,18 @@ fn attaches(previous: Option<char>, small: char) -> bool {
 /// Chunks that Japanese typing hardly makes: letters the romaji left over, and small kana typed on their own with
 /// l / x that do not belong to the kana before them. っ never counts (a final っ is typed "ltu").
 pub fn odd_chunks(keys: &[char], chunks: &[Chunk]) -> Vec<(usize, usize)> {
+    odd_chunks_with_table(keys, chunks, RomajiTable::default_table())
+}
+
+/// Same as `odd_chunks`, using `table` for valid kana combinations and vowels.
+pub fn odd_chunks_with_table(keys: &[char], chunks: &[Chunk], table: &RomajiTable) -> Vec<(usize, usize)> {
     let mut odd = Vec::new();
     let mut previous: Option<char> = None;
     for chunk in chunks {
         let small = chunk.kana.chars().all(|c| SMALL_KANA.contains(c));
         if chunk.kana.chars().any(is_latin)
             || ("lx".contains(keys[chunk.start]) && chunk.kana != "っ" && small
-                && !attaches(previous, chunk.kana.chars().next().unwrap()))
+                && !attaches(table, previous, chunk.kana.chars().next().unwrap()))
         {
             odd.push((chunk.start, chunk.end));
         }
@@ -413,15 +386,15 @@ pub struct Overlay<'a> {
     pub max_len: usize,
 }
 
-/// Compose keys[b..] afresh until a chunk ends on one of the original chunk ends: (kana, that key position), or None
-/// if that takes more than 4 chunks.
-fn bridge(keys: &[char], b: usize, bounds: &BTreeMap<usize, usize>) -> Option<(String, usize)> {
-    for (count, chunk) in compose(&keys[b..]).iter().enumerate() {
+/// Compose keys[b..] afresh using `table` until a chunk ends on one of the original chunk ends: (kana, that key
+/// position), or None if that takes more than 4 chunks.
+fn bridge(keys: &[char], b: usize, bounds: &BTreeMap<usize, usize>, table: &RomajiTable) -> Option<(String, usize)> {
+    for (count, chunk) in table.compose(&keys[b..]).iter().enumerate() {
         if count + 1 > 4 {
             return None;
         }
         if bounds.contains_key(&(b + chunk.end)) {
-            return Some((reading_of(&compose(&keys[b..b + chunk.end])), b + chunk.end));
+            return Some((reading_of(&table.compose(&keys[b..b + chunk.end])), b + chunk.end));
         }
     }
     None
@@ -431,6 +404,12 @@ fn bridge(keys: &[char], b: usize, bounds: &BTreeMap<usize, usize>) -> Option<(S
 /// `special_edges` in english.py with its defaults), with the user's spellings (`overlay`) among the words.
 pub fn special_edges(keys: &[char], chunks: &[Chunk], dictionary: &Dictionary, english: &EnglishLexicon,
                      overlay: Option<&Overlay>) -> Vec<SpecialEdge> {
+    special_edges_with_table(keys, chunks, dictionary, english, overlay, RomajiTable::default_table())
+}
+
+/// Same as `special_edges`, using `table` to re-compose bridge spans and detect odd chunks.
+pub fn special_edges_with_table(keys: &[char], chunks: &[Chunk], dictionary: &Dictionary, english: &EnglishLexicon,
+                                overlay: Option<&Overlay>, table: &RomajiTable) -> Vec<SpecialEdge> {
     const MAX_WORDS_PER_RUN: usize = 4;
     const MAX_TYPED_PER_RUN: usize = 3;
     const MAX_TYPED_LEN: usize = 20;
@@ -449,7 +428,7 @@ pub fn special_edges(keys: &[char], chunks: &[Chunk], dictionary: &Dictionary, e
         p += chunk.kana.chars().count();
         kana_at.insert(chunk.end, p);
     }
-    let odd = odd_chunks(keys, chunks);
+    let odd = odd_chunks_with_table(keys, chunks, table);
     let leftover: FxHashSet<usize> = odd.iter().flat_map(|&(s, e)| s..e).collect();
     let mut bridges: FxHashMap<usize, Option<(String, usize)>> = FxHashMap::default();
     let node = |b: usize| kana_at.get(&b).map_or(Node::Key(b), |&p| Node::Reading(p));
@@ -457,7 +436,7 @@ pub fn special_edges(keys: &[char], chunks: &[Chunk], dictionary: &Dictionary, e
         if kana_at.contains_key(&b) {
             return true;
         }
-        let found = bridges.entry(b).or_insert_with(|| bridge(keys, b, &kana_at));
+        let found = bridges.entry(b).or_insert_with(|| bridge(keys, b, &kana_at, table));
         found.as_ref().is_some_and(|(kana, _)| !kana.chars().any(is_latin))
     };
 

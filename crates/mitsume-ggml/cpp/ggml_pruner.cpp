@@ -501,14 +501,44 @@ MgPruner * mg_pruner_create(const MgPrunerConfig * cfg, const MgTensorView * ten
     const int32_t D = cfg->d_model;
     const int32_t R = cfg->rank;
 
-    // 1. Load CPU-side embedding & categorical lookup tables
-    const MgTensorView * v_char = get_req("char_emb.weight");
+    // 1. Load CPU-side embedding & categorical lookup tables (supports dense or 2-band adaptive char_emb)
+    auto it_char = tmap.find("char_emb.weight");
+    if (it_char != tmap.end()) {
+        p->char_vocab = (int32_t)it_char->second.shape[0];
+        p->char_emb = view_to_f32(it_char->second);
+    } else {
+        const MgTensorView * v_ch = get_req("char_emb_head.weight");
+        const MgTensorView * v_ct = get_req("char_emb_tail.weight");
+        const MgTensorView * v_cp = get_req("char_emb_tail_proj.weight");
+        if (!v_ch || !v_ct || !v_cp) { delete p; return nullptr; }
+        const int32_t n_head = (int32_t)v_ch->shape[0];
+        const int32_t n_tail = (int32_t)v_ct->shape[0];
+        const int32_t r_tail = (int32_t)v_ct->shape[1];
+        if (v_ch->shape[1] != D || v_cp->shape[0] != D || v_cp->shape[1] != r_tail) {
+            set_err(err_buf, err_cap, "pruner bad 2-band char_emb shapes");
+            delete p; return nullptr;
+        }
+        std::vector<float> h_f = view_to_f32(*v_ch);
+        std::vector<float> t_f = view_to_f32(*v_ct);
+        std::vector<float> p_f = view_to_f32(*v_cp); // [D, r_tail]
+        p->char_vocab = n_head + n_tail;
+        p->char_emb.resize((size_t)p->char_vocab * D);
+        std::memcpy(p->char_emb.data(), h_f.data(), h_f.size() * sizeof(float));
+        for (int32_t i = 0; i < n_tail; ++i) {
+            const float * ti = t_f.data() + (size_t)i * r_tail;
+            float * out = p->char_emb.data() + (size_t)(n_head + i) * D;
+            for (int32_t d = 0; d < D; ++d) {
+                const float * pd = p_f.data() + (size_t)d * r_tail;
+                float acc = 0.0f;
+                for (int32_t r = 0; r < r_tail; ++r) acc += ti[r] * pd[r];
+                out[d] = acc;
+            }
+        }
+    }
     const MgTensorView * v_seg = get_req("seg_emb.weight");
     const MgTensorView * v_pos = get_req("pos_emb.weight");
     const MgTensorView * v_slen = get_req("surf_len_emb.weight");
-    if (!v_char || !v_seg || !v_pos || !v_slen) { delete p; return nullptr; }
-    p->char_vocab = (int32_t)v_char->shape[0];
-    p->char_emb = view_to_f32(*v_char);
+    if (!v_seg || !v_pos || !v_slen) { delete p; return nullptr; }
     p->seg_emb = view_to_f32(*v_seg);
     p->pos_emb = view_to_f32(*v_pos);
     p->surf_len_emb = view_to_f32(*v_slen);

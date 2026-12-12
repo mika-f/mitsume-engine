@@ -727,6 +727,51 @@ int32_t mitsume_engine_live_observe(MitsumeEngine *engine, const char *active_re
 /* Resets all promoted live-window clauses (call on commit, cancel, or idle clear). */
 void mitsume_engine_live_reset(MitsumeEngine *engine);
 
+/*
+ * Customizable UTF-8 romaji table.
+ * Replaces the engine's built-in romaji table (used by mitsume_engine_compose_romaji and by English-word bridge
+ * re-composition inside mitsume_conversion_open_keys). Any valid UTF-8 strings (including 4-byte non-BMP Unicode
+ * scalars such as "𛀆" U+1B006, IVS, or emoji) are supported for both `keys` and `output`.
+ * Opening an engine with MITSUME_ROMAJI_TABLE naming a UTF-8 TSV file loads it automatically.
+ */
+
+typedef struct {
+    const char *keys;        /* UTF-8 input sequence (non-empty) */
+    const char *output;      /* UTF-8 output text (non-empty) */
+    const char *next_input;  /* optional UTF-8 carry-over input (NULL or "" for none) */
+} MitsumeRomajiRule;
+
+typedef struct {
+    uint32_t start;          /* start Unicode scalar offset in `keys` */
+    uint32_t end;            /* end Unicode scalar offset in `keys` */
+    char *kana;              /* UTF-8 composed output chunk (owned; freed by mitsume_chunk_list_free) */
+} MitsumeOwnedChunk;
+
+typedef struct {
+    MitsumeOwnedChunk *items;
+    size_t count;
+} MitsumeChunkList;
+
+/* Replaces the engine's romaji table with `rule_count` UTF-8 rules. */
+int32_t mitsume_engine_set_romaji_table(MitsumeEngine *engine, const MitsumeRomajiRule *rules, size_t rule_count);
+
+/* Replaces the engine's romaji table by parsing UTF-8 TSV text (`keys<TAB>output[<TAB>next_input]`). */
+int32_t mitsume_engine_set_romaji_table_tsv(MitsumeEngine *engine, const char *tsv);
+
+/* Loads a UTF-8 TSV romaji table from `path` and sets it on the engine. */
+int32_t mitsume_engine_load_romaji_table(MitsumeEngine *engine, const char *path);
+
+/* Restores the engine's built-in default romaji table. */
+int32_t mitsume_engine_reset_romaji_table(MitsumeEngine *engine);
+
+/* Returns the number of active romaji rules on `engine` (0 if NULL). */
+size_t mitsume_engine_romaji_rule_count(const MitsumeEngine *engine);
+
+/* Composes UTF-8 `keys` using the engine's active romaji table. Free `*out` with mitsume_chunk_list_free(). */
+int32_t mitsume_engine_compose_romaji(const MitsumeEngine *engine, const char *keys, MitsumeChunkList *out);
+
+void mitsume_chunk_list_free(MitsumeChunkList *list);
+
 /* The last error on this thread; valid until the next call on this thread. Never NULL. */
 const char *mitsume_last_error_message(void);
 

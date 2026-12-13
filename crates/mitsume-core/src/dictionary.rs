@@ -116,6 +116,21 @@ fn read_mozc(dir: &Path, max_span: usize, name_ids: Option<&FxHashSet<u32>>) -> 
     Ok(entries)
 }
 
+/// SudachiDict `cost == 0` single-kanji entries on readings of 3+ chars that Mozc already covers (typically
+/// `left_id == -1` split/normalization headwords or rare nanori such as `むすめ -> 女`, `かみのけ -> 髪`,
+/// `あける -> 暁`) receive the cheapest Sudachi cost bucket and beat everyday multi-character words under a
+/// character-level LM. Filter them at dictionary build time without shifting calibrated entry costs.
+fn is_sudachi_single_kanji_zero_cost_trap(reading: &str, surface: &str, cost: i32, mozc: &Lists) -> bool {
+    if cost != 0 || !mozc.contains_key(reading) || reading.chars().count() < 3 {
+        return false;
+    }
+    let mut chars = surface.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c),
+        _ => false,
+    }
+}
+
 fn read_sudachi(dir: &Path, max_span: usize, mozc: &Lists) -> Result<Vec<Row>> {
     let mut entries = Vec::new();
     for name in ["small_lex.csv", "core_lex.csv", "notcore_lex.csv"] {
@@ -141,6 +156,9 @@ fn read_sudachi(dir: &Path, max_span: usize, mozc: &Lists) -> Result<Vec<Row>> {
             } else {
                 10000
             };
+            if is_sudachi_single_kanji_zero_cost_trap(&reading, &surface, cost, mozc) {
+                return Ok(());
+            }
             let name = parts[5..8] == SUDACHI_NAME_POS;
             entries.push((reading, surface, cost, name));
             Ok(())
@@ -904,5 +922,24 @@ mod tests {
         let stripped = Dictionary::from_bytes(loaded.without_table_rows()).unwrap();
         assert_eq!(stripped.table_row_count(), None);
         assert_eq!(stripped.mozc(0).collect::<Vec<_>>(), vec![("木", 100)]);
+    }
+
+    #[test]
+    fn filters_sudachi_zero_cost_single_kanji_traps() {
+        let mozc = lists(&[
+            ("むすめ", &[("娘", 3881)]),
+            ("かみのけ", &[("髪の毛", 4584)]),
+            ("あい", &[("合い", 1000)]),
+            ("しおきじん", &[("仕置人", 5000)]),
+        ]);
+        // Dropped: cost == 0, reading >= 3 chars, Mozc already has reading, surface is 1 kanji
+        assert!(is_sudachi_single_kanji_zero_cost_trap("むすめ", "女", 0, &mozc));
+        assert!(is_sudachi_single_kanji_zero_cost_trap("かみのけ", "髪", 0, &mozc));
+        // Kept: non-zero calibrated cost, multi-char surface, short reading (<3), or reading absent from Mozc
+        assert!(!is_sudachi_single_kanji_zero_cost_trap("むすめ", "女", 5000, &mozc));
+        assert!(!is_sudachi_single_kanji_zero_cost_trap("むすめ", "むす美", 0, &mozc));
+        assert!(!is_sudachi_single_kanji_zero_cost_trap("しおきじん", "仕置人", 0, &mozc));
+        assert!(!is_sudachi_single_kanji_zero_cost_trap("あい", "哀", 0, &mozc));
+        assert!(!is_sudachi_single_kanji_zero_cost_trap("あける", "暁", 0, &mozc));
     }
 }

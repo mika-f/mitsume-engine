@@ -262,7 +262,7 @@ const INTERJECTIONS: &[&str] = &[
 
 /// A segment's part of speech, guessed from its surface (the dictionary has none), or from the kind of the
 /// registered word it is (`kind`): names, places, organizations and products are proper nouns, other nouns nouns,
-/// phrases other words. Otherwise: no letter at all (symbols, punctuation) is not a content word; in hiragana alone,
+/// phrases other words, adjectives adjectives. Otherwise: no letter at all (symbols, punctuation) is not a content word; in hiragana alone,
 /// one character (a particle) or one of the common function words (`FUNCTION_WORDS`) is not one either, a pronoun or
 /// formal noun (`NOUNS`) is a noun, an interjection another word, a word ending in an u-row kana or い (the dictionary form) a verb or
 /// adjective, anything else another word; お / ご / 御 then kanji (a
@@ -274,6 +274,7 @@ pub fn part_of_speech(surface: &str, kind: Option<Kind>) -> u8 {
             Kind::Surname | Kind::GivenName | Kind::Place | Kind::Organization | Kind::Product => POS_PROPER_NOUN,
             Kind::Noun => POS_NOUN,
             Kind::Phrase => POS_OTHER,
+            Kind::Adjective => POS_VERB,
         };
     }
     let chars: Vec<char> = surface.chars().collect();
@@ -719,6 +720,7 @@ mod tests {
         assert_eq!(pos("これ"), POS_NOUN);
         assert_eq!(part_of_speech("中澤", Some(Kind::Surname)), POS_PROPER_NOUN);
         assert_eq!(part_of_speech("はろー", Some(Kind::Phrase)), POS_OTHER);
+        assert_eq!(part_of_speech("違く", Some(Kind::Adjective)), POS_VERB);
     }
 
     #[test]

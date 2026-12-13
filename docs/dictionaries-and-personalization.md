@@ -22,6 +22,22 @@ Use the **user lexicon** (`mitsume_core::user_lexicon::UserLexicon` / `mitsume_u
 | `Kind::Product` | `MITSUME_USER_KIND_PRODUCT` (`4`) | `製品/作品` |
 | `Kind::Noun` | `MITSUME_USER_KIND_NOUN` (`5`) | `一般名詞` |
 | `Kind::Phrase` | `MITSUME_USER_KIND_PHRASE` (`6`) | `固定句` |
+| `Kind::Adjective` | `MITSUME_USER_KIND_ADJECTIVE` (`7`) | `形容詞` |
+
+### Adjectives
+
+Register an adjective once, in the form ending in い, and its other forms convert too (`user_lexicon::inflections`). `ちがい` → `違い` gives 違くて, 違かった, 違くない and 違ければ; `かっこいい` → `カッコいい` gives カッコよくて.
+
+- The forms are cut as the dictionary cuts its own adjectives: `違く`, `違かっ`, `違けれ`, `違かろ`, `違けりゃ`, `違さ`, `違そう`, `違すぎ`.
+- The forms are short and turn up inside other words, so a form gets the bonus only where it is surely the adjective:
+  - before what the form goes on with (`違く` + て / ない / なる / する, `違かっ` + た), so `ちがくぶ` stays 地学部;
+  - not over a common word and its particle, so `どっちがかった` stays どっちが勝った;
+  - not over a verb and たい, so with `いたい` → `イタい`, `あいたかった` stays 会いたかった;
+  - not over a noun with the same reading before another noun or って, so `ちがくてすと` stays 地学テスト;
+  - not where the dictionary already has that spelling first, so `まちがい` stays 間違い.
+- Elsewhere a form is an ordinary edge without the bonus, and `Candidate::user` is not set for it.
+- Choosing a form counts as a use of the registered word. The TSV holds only the word as registered.
+- An adjective whose reading or surface does not end in い converts only as registered.
 
 ### TSV File Format
 

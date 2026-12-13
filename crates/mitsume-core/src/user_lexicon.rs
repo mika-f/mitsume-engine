@@ -1,13 +1,18 @@
-//! User-registered custom words (nouns and fixed phrases), overlaid onto the dictionary lattice without
+//! User-registered custom words (nouns, fixed phrases and adjectives), overlaid onto the dictionary lattice without
 //! retraining. An entry is a reading (hiragana, or the spelling of a word typed in Latin letters), a surface, a kind
-//! (a surname, a given name, a place, an organization, a product or work, a common noun, a set phrase), and its
-//! history: how often the user chose it and when last.
+//! (a surname, a given name, a place, an organization, a product or work, a common noun, a set phrase, an adjective),
+//! and its history: how often the user chose it and when last.
 //!
 //! The engine draws the lexicon over the dictionary lattice (`Engine::user_lattice`): wherever a reading matches, one
 //! edge per entry, shaped like a dictionary edge of rank 0 with the median Mozc cost of its kind (pruner never saw a
 //! separate "user" kind, so the edge borrows the dictionary's), or, when the dictionary already has that surface over
 //! that span, that edge with its rank set to 0. The entries whose reading is a spelling in Latin letters also lie over
 //! the English word list for conversions of keys (`english::Overlay`).
+//!
+//! An adjective is registered once, as the dictionary writes it (ちがい 違い), and inflects (`inflections`): 違く,
+//! 違かっ, 違けれ, ... are laid over the lattice too, cut where the dictionary cuts its adjectives' (高く | て). Their
+//! readings are short and turn up in other words (ちがく: 地学; どっちがかった: どっちが勝った), so they get the bonus only
+//! where they are surely the adjective (`Engine::overlay`).
 //!
 //! Pruner's score of a registered edge gets a fixed bonus (`Scoring`): `a` (half of it for a reading of one or two
 //! characters) and the history's `b × ln(1 + count) × 2^(−days since last chosen / half-life)`. Settings, not
@@ -31,7 +36,7 @@ pub const MAX_READING_CHARS: usize = 32;
 /// The longest surface, in characters.
 pub const MAX_SURFACE_CHARS: usize = 64;
 
-/// What a registered word is (v1: nouns only).
+/// What a registered word is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     /// 人名姓
@@ -48,11 +53,13 @@ pub enum Kind {
     Noun,
     /// 固定句
     Phrase,
+    /// 形容詞: inflects (`inflections`)
+    Adjective,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 7] =
-        [Kind::Surname, Kind::GivenName, Kind::Place, Kind::Organization, Kind::Product, Kind::Noun, Kind::Phrase];
+    pub const ALL: [Kind; 8] = [Kind::Surname, Kind::GivenName, Kind::Place, Kind::Organization, Kind::Product,
+                                Kind::Noun, Kind::Phrase, Kind::Adjective];
 
     /// The kind's name, as the file and the IME write it.
     pub fn name(self) -> &'static str {
@@ -64,6 +71,7 @@ impl Kind {
             Kind::Product => "製品/作品",
             Kind::Noun => "一般名詞",
             Kind::Phrase => "固定句",
+            Kind::Adjective => "形容詞",
         }
     }
 
@@ -83,7 +91,8 @@ impl Kind {
     /// The Mozc cost a registered edge of this kind carries (the dictionary never has the word, so pruner reads a
     /// stand-in): the median cost over the (reading, surface) pairs whose cheapest Mozc OSS entry is of the kind
     /// (人名姓 / 人名名 / 地名 / 組織 from Mozc's 名詞,固有名詞,人名,姓 / 人名,名 / 地域 / 組織; 製品/作品 as
-    /// 名詞,固有名詞,一般; 一般名詞 as 名詞,一般; 固定句 as 感動詞).
+    /// 名詞,固有名詞,一般; 一般名詞 as 名詞,一般; 固定句 as 感動詞; 形容詞 over the dictionary forms of the words
+    /// lexicon.dict has in -い, -く, -かっ and -けれ).
     pub fn mozc_cost(self) -> i32 {
         match self {
             Kind::Surname => 7218,
@@ -93,6 +102,7 @@ impl Kind {
             Kind::Product => 6655,
             Kind::Noun => 7792,
             Kind::Phrase => 4976,
+            Kind::Adjective => 6296,
         }
     }
 }
@@ -108,6 +118,66 @@ pub struct Entry {
     pub count: u32,
     /// When the user chose it last, in seconds since 1970-01-01T00:00:00Z.
     pub last_selected: Option<u64>,
+}
+
+/// What an adjective's stem takes, as the dictionary cuts it (高く, 高かっ, 高けれ, ...), with what the form surely goes
+/// on with: て, た, ば and the like, which follow no noun of the same reading (ちがくて), and not は, も, と or なら, which
+/// do (地学は, 地学なら). って is here for the words no noun reads as (エモくって); the engine leaves it out for the others.
+const ENDINGS: [(&str, &[&str]); 8] = [
+    ("く", &["て", "って", "ちゃ", "ない", "なか", "なく", "なけ", "なき", "なり", "なる", "なっ", "なれ", "ね", "する", "すれ", "して",
+            "した", "しな", "しよ", "しま"]),
+    ("かっ", &["た"]),
+    ("けれ", &["ば", "ど"]),
+    ("かろ", &["う"]),
+    ("けりゃ", &[""]),
+    ("さ", &[]),
+    ("そう", &[]),
+    ("すぎ", &[]),
+];
+
+/// A form an entry is also written in (`inflections`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Form {
+    pub reading: String,
+    pub surface: String,
+    /// What the stem takes: く, かっ, ...
+    pub ending: &'static str,
+    follows: &'static [&'static str],
+}
+
+impl Form {
+    /// What `rest`, the reading after the form, begins with if it goes on as the form does (違かっ | た): the longest.
+    pub fn goes_on_with(&self, rest: &str) -> Option<&'static str> {
+        self.follows.iter().copied().filter(|f| rest.starts_with(f)).max_by_key(|f| f.len())
+    }
+}
+
+/// The forms of an adjective besides the one it is registered in, which ends in い in both its reading and its surface
+/// (or イ, in katakana): none for another word. One in いい (かっこいい, 気持ち良い) takes よ (かっこよく, 気持ち良く), but for
+/// かわいい.
+pub fn inflections(entry: &Entry) -> Vec<Form> {
+    if entry.kind != Kind::Adjective {
+        return Vec::new();
+    }
+    let (Some(mut reading), Some(mut surface)) =
+        (entry.reading.strip_suffix('い').map(str::to_string), entry.surface.strip_suffix(['い', 'イ']).map(str::to_string))
+    else {
+        return Vec::new();
+    };
+    if reading.ends_with('い') && !reading.ends_with("わい") {
+        reading.pop();
+        reading.push('よ');
+        if let Some(stem) = surface.strip_suffix(['い', 'イ']) {
+            surface = format!("{stem}よ");
+        }
+    }
+    if reading.is_empty() || surface.is_empty() {
+        return Vec::new();
+    }
+    ENDINGS.iter()
+        .map(|&(ending, follows)| Form { reading: format!("{reading}{ending}"), surface: format!("{surface}{ending}"), ending, follows })
+        .filter(|f| f.reading.chars().count() <= MAX_READING_CHARS && f.surface.chars().count() <= MAX_SURFACE_CHARS)
+        .collect()
 }
 
 /// The fixed bonuses on a registered edge's pruner score (`bonus`): settings, not learned.
@@ -186,9 +256,11 @@ pub struct UserLexicon {
     entries: Vec<Entry>,
     /// reading -> entries, in the lexicon's order
     by_reading: FxHashMap<String, Vec<u32>>,
+    /// reading -> the adjectives' forms read so (`inflections`), each with its entry, in the lexicon's order
+    forms: FxHashMap<String, Vec<(u32, Form)>>,
     /// spelling (Latin letters, lower case) -> (surface, entry), for the English overlay
     english: FxHashMap<String, Vec<(String, u32)>>,
-    /// first char of reading -> bitmask of reading lengths present (bit `len - 1`, max 32)
+    /// first char of reading (of an entry or a form) -> bitmask of reading lengths present (bit `len - 1`, max 32)
     first_char_masks: FxHashMap<char, u64>,
     max_reading: usize,
     max_spelling: usize,
@@ -218,6 +290,12 @@ impl UserLexicon {
         self.by_reading.get(&reading)?.iter().map(|&i| &self.entries[i as usize]).find(|e| e.surface == surface)
     }
 
+    /// The entry that writes (reading, surface), as it is registered or in one of its forms (`inflections`).
+    pub fn written_by(&self, reading: &str, surface: &str) -> Option<&Entry> {
+        let reading = normalize_reading(reading).ok()?;
+        self.writer(&reading, surface).map(|i| &self.entries[i])
+    }
+
     /// Adds `entry`, replacing an entry of the same reading and surface (history included: the caller passes what
     /// it wants kept). Returns the entry's place in `entries`. O(1) amortized (no full re-index).
     pub fn add(&mut self, entry: Entry) -> Result<usize> {
@@ -225,24 +303,17 @@ impl UserLexicon {
         check_surface(&entry.surface)?;
         let entry = Entry { reading, ..entry };
         if let Some(i) = self.position(&entry.reading, &entry.surface) {
+            let inflects = |e: &Entry| e.kind == Kind::Adjective;
+            let changed = inflects(&entry) != inflects(&self.entries[i]);
             self.entries[i] = entry;
+            if changed {
+                self.index();
+            }
             return Ok(i);
         }
-        let idx = self.entries.len();
-        let rlen = entry.reading.chars().count();
-        self.max_reading = self.max_reading.max(rlen);
-        if let Some(first) = entry.reading.chars().next() {
-            if rlen >= 1 && rlen <= 64 {
-                *self.first_char_masks.entry(first).or_insert(0) |= 1u64 << (rlen - 1);
-            }
-        }
-        self.by_reading.entry(entry.reading.clone()).or_default().push(idx as u32);
-        if is_spelling(&entry.reading) {
-            self.english.entry(entry.reading.clone()).or_default().push((entry.surface.clone(), idx as u32));
-            self.max_spelling = self.max_spelling.max(rlen);
-        }
         self.entries.push(entry);
-        Ok(idx)
+        self.index_entry(self.entries.len() - 1);
+        Ok(self.entries.len() - 1)
     }
 
     /// Removes (reading, surface); whether it was there.
@@ -258,10 +329,11 @@ impl UserLexicon {
         }
     }
 
-    /// The user chose (reading, surface) at `now`: one more use, the latest; whether it is registered.
+    /// The user chose (reading, surface), an entry or a form of one (`written_by`), at `now`: one more use of the
+    /// entry, the latest; whether it is registered.
     pub fn record_use(&mut self, reading: &str, surface: &str, now: u64) -> bool {
         let Some(reading) = normalize_reading(reading).ok() else { return false };
-        match self.position(&reading, surface) {
+        match self.writer(&reading, surface) {
             Some(i) => {
                 let entry = &mut self.entries[i];
                 entry.count = entry.count.saturating_add(1);
@@ -274,36 +346,48 @@ impl UserLexicon {
 
     pub fn clear(&mut self) {
         self.entries.clear();
-        self.by_reading.clear();
-        self.english.clear();
-        self.first_char_masks.clear();
-        self.max_reading = 0;
-        self.max_spelling = 0;
+        self.index();
     }
 
     fn position(&self, reading: &str, surface: &str) -> Option<usize> {
         self.by_reading.get(reading)?.iter().map(|&i| i as usize).find(|&i| self.entries[i].surface == surface)
     }
 
+    /// The entry that writes (`reading`, `surface`): the one registered so, else the first with such a form.
+    fn writer(&self, reading: &str, surface: &str) -> Option<usize> {
+        self.position(reading, surface)
+            .or_else(|| self.forms_with_reading(reading).iter().find(|(_, f)| f.surface == surface).map(|&(i, _)| i as usize))
+    }
+
     fn index(&mut self) {
         self.by_reading.clear();
+        self.forms.clear();
         self.english.clear();
         self.first_char_masks.clear();
         self.max_reading = 0;
         self.max_spelling = 0;
-        for (i, entry) in self.entries.iter().enumerate() {
-            let rlen = entry.reading.chars().count();
-            self.by_reading.entry(entry.reading.clone()).or_default().push(i as u32);
+        for i in 0..self.entries.len() {
+            self.index_entry(i);
+        }
+    }
+
+    fn index_entry(&mut self, i: usize) {
+        let entry = &self.entries[i];
+        let forms = inflections(entry);
+        for reading in std::iter::once(&entry.reading).chain(forms.iter().map(|f| &f.reading)) {
+            let rlen = reading.chars().count();
             self.max_reading = self.max_reading.max(rlen);
-            if let Some(first) = entry.reading.chars().next() {
-                if rlen >= 1 && rlen <= 64 {
-                    *self.first_char_masks.entry(first).or_insert(0) |= 1u64 << (rlen - 1);
-                }
+            if let Some(first) = reading.chars().next() {
+                *self.first_char_masks.entry(first).or_insert(0) |= 1u64 << (rlen - 1);
             }
-            if is_spelling(&entry.reading) {
-                self.english.entry(entry.reading.clone()).or_default().push((entry.surface.clone(), i as u32));
-                self.max_spelling = self.max_spelling.max(rlen);
-            }
+        }
+        self.by_reading.entry(entry.reading.clone()).or_default().push(i as u32);
+        if is_spelling(&entry.reading) {
+            self.english.entry(entry.reading.clone()).or_default().push((entry.surface.clone(), i as u32));
+            self.max_spelling = self.max_spelling.max(entry.reading.chars().count());
+        }
+        for form in forms {
+            self.forms.entry(form.reading.clone()).or_default().push((i as u32, form));
         }
     }
 
@@ -317,7 +401,12 @@ impl UserLexicon {
         self.by_reading.get(reading).map_or(&[], |v| v.as_slice())
     }
 
-    /// The longest reading, in characters (0 when empty).
+    /// The forms read exactly `reading` (`inflections`), each with its entry, in the lexicon's order.
+    pub fn forms_with_reading(&self, reading: &str) -> &[(u32, Form)] {
+        self.forms.get(reading).map_or(&[], |v| v.as_slice())
+    }
+
+    /// The longest reading, of an entry or a form, in characters (0 when empty).
     pub fn max_reading_chars(&self) -> usize {
         self.max_reading
     }
@@ -404,7 +493,7 @@ mod tests {
             assert!(kind.mozc_cost() > 0);
         }
         assert_eq!(Kind::parse("動詞"), None);
-        assert_eq!(Kind::from_index(7), None);
+        assert_eq!(Kind::from_index(8), None);
         // Median Mozc OSS costs for core proper-noun kinds
         assert_eq!([Kind::Surname, Kind::GivenName, Kind::Place, Kind::Organization].map(Kind::mozc_cost), [7218, 6666, 7358, 7081]);
     }
@@ -436,6 +525,62 @@ mod tests {
         assert!(lexicon.add(entry("あ", "", Kind::Noun)).is_err());
         lexicon.clear();
         assert!(lexicon.is_empty() && lexicon.with_reading("みのきし").is_empty());
+    }
+
+    #[test]
+    fn an_adjective_inflects() {
+        let forms = |reading: &str, surface: &str| -> Vec<(String, String)> {
+            inflections(&entry(reading, surface, Kind::Adjective)).into_iter().map(|f| (f.reading, f.surface)).collect()
+        };
+        let pair = |r: &str, s: &str| (r.to_string(), s.to_string());
+        assert_eq!(forms("ちがい", "違い"),
+                   [pair("ちがく", "違く"), pair("ちがかっ", "違かっ"), pair("ちがけれ", "違けれ"), pair("ちがかろ", "違かろ"),
+                    pair("ちがけりゃ", "違けりゃ"), pair("ちがさ", "違さ"), pair("ちがそう", "違そう"),
+                    pair("ちがすぎ", "違すぎ")]);
+        assert_eq!(forms("やばい", "ヤバイ")[0], pair("やばく", "ヤバく"));
+        // いい takes よ, kanji and kana; かわいい does not
+        assert_eq!(forms("かっこいい", "カッコいい")[1], pair("かっこよかっ", "カッコよかっ"));
+        assert_eq!(forms("きもちいい", "気持ち良い")[0], pair("きもちよく", "気持ち良く"));
+        assert_eq!(forms("かわいい", "カワイイ")[0], pair("かわいく", "カワイく"));
+        // nothing to inflect: no い (nor one with a variation selector), nothing before it, another kind, too long a form
+        for (reading, surface) in [("ちがう", "違う"), ("きれい", "綺麗"), ("い", "い"), ("emoi", "エモい"), ("ちがい", "違い\u{fe0f}")] {
+            assert!(forms(reading, surface).is_empty(), "{surface}");
+        }
+        assert!(inflections(&entry("ちがい", "違い", Kind::Noun)).is_empty());
+        let long = "あ".repeat(MAX_READING_CHARS - 1) + "い";
+        assert!(forms(&long, "長い").iter().all(|(r, _)| r.chars().count() <= MAX_READING_CHARS));
+        // what a form goes on with
+        let ku = &inflections(&entry("ちがい", "違い", Kind::Adjective))[0];
+        for (rest, begins) in [("て", "て"), ("ってさ", "って"), ("なかった", "なか"), ("ねえ", "ね"), ("してほしい", "して")] {
+            assert_eq!(ku.goes_on_with(rest), Some(begins));
+        }
+        for rest in ["", "ぶ", "は", "なら", "の", "くろい", "しつ"] {
+            assert_eq!(ku.goes_on_with(rest), None, "{rest}");
+        }
+    }
+
+    #[test]
+    fn an_adjectives_forms_are_found_and_count_as_its_use() {
+        let mut lexicon = UserLexicon::new();
+        lexicon.add(entry("ちがい", "違い", Kind::Adjective)).unwrap();
+        lexicon.add(entry("ちがかっ", "値がかっ", Kind::Noun)).unwrap();
+        assert_eq!(lexicon.len(), 2, "the forms are no entries");
+        let found: Vec<(u32, &str)> = lexicon.forms_with_reading("ちがく").iter().map(|(i, f)| (*i, f.surface.as_str())).collect();
+        assert_eq!(found, [(0, "違く")]);
+        assert_eq!(lexicon.max_reading_chars(), 5);
+        assert!(lexicon.get("ちがく", "違く").is_none() && lexicon.written_by("チガク", "違く").is_some());
+        assert!(lexicon.record_use("ちがく", "違く", 1_000) && lexicon.record_use("ちがかっ", "違かっ", 2_000));
+        assert!(!lexicon.record_use("ちがく", "地学", 3_000));
+        let used = lexicon.get("ちがい", "違い").unwrap();
+        assert_eq!((used.count, used.last_selected), (2, Some(2_000)));
+        // the file has the word as registered
+        assert!(lexicon.to_tsv().contains("ちがい\t違い\t形容詞\t2\t2000\n") && !lexicon.to_tsv().contains("違く"));
+        // registered again as a noun: no forms; and back
+        lexicon.add(entry("ちがい", "違い", Kind::Noun)).unwrap();
+        assert!(lexicon.forms_with_reading("ちがく").is_empty());
+        lexicon.add(entry("ちがい", "違い", Kind::Adjective)).unwrap();
+        assert_eq!(lexicon.forms_with_reading("ちがく").len(), 1);
+        assert!(lexicon.remove("ちがい", "違い") && lexicon.forms_with_reading("ちがく").is_empty());
     }
 
     #[test]

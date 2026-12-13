@@ -131,7 +131,8 @@ pub const MITSUME_USER_KIND_ORGANIZATION: u32 = 3;
 pub const MITSUME_USER_KIND_PRODUCT: u32 = 4;
 pub const MITSUME_USER_KIND_NOUN: u32 = 5;
 pub const MITSUME_USER_KIND_PHRASE: u32 = 6;
-pub const MITSUME_USER_KIND_COUNT: u32 = 7;
+pub const MITSUME_USER_KIND_ADJECTIVE: u32 = 7;
+pub const MITSUME_USER_KIND_COUNT: u32 = 8;
 
 /// The environment variable naming a user lexicon file to load when an engine opens (`mitsume_engine_open`): for
 /// measuring with a caller that cannot call `mitsume_user_lexicon_load` (MitsumeApp's mitsume-eval); the IME loads
@@ -933,11 +934,11 @@ pub extern "C" fn mitsume_last_error_message() -> *const c_char {
 // ----------------------------------------------------------------------------
 // User-registered words (`mitsume_core::user_lexicon`)
 
-/// The kind's name (人名姓, 人名名, 地名, 組織, 製品/作品, 一般名詞, 固定句), as the lexicon file writes it; NULL for an
-/// unknown kind. A static string.
+/// The kind's name (人名姓, 人名名, 地名, 組織, 製品/作品, 一般名詞, 固定句, 形容詞), as the lexicon file writes it; NULL for
+/// an unknown kind. A static string.
 #[no_mangle]
 pub extern "C" fn mitsume_user_kind_name(kind: u32) -> *const c_char {
-    const NAMES: [&CStr; 7] = [c"人名姓", c"人名名", c"地名", c"組織", c"製品/作品", c"一般名詞", c"固定句"];
+    const NAMES: [&CStr; 8] = [c"人名姓", c"人名名", c"地名", c"組織", c"製品/作品", c"一般名詞", c"固定句", c"形容詞"];
     match UserKind::from_index(kind) {
         Some(k) => NAMES[k.index() as usize].as_ptr(),
         None => ptr::null(),
@@ -974,7 +975,8 @@ pub unsafe extern "C" fn mitsume_user_lexicon_save(engine: *const MitsumeEngine,
 
 /// Registers a word: `reading` (hiragana or katakana, or the spelling of a word typed in Latin letters), `surface`,
 /// `kind` (MITSUME_USER_KIND_*), and its history (`count` uses, `last_selected` seconds since 1970-01-01T00:00:00Z,
-/// 0 for never). A word of the same reading and surface is replaced, history included. It is in every conversion
+/// 0 for never). An adjective (MITSUME_USER_KIND_ADJECTIVE) is registered in the form ending in い, and its other forms
+/// come up too. A word of the same reading and surface is replaced, history included. It is in every conversion
 /// from then on: no training, no reopening.
 ///
 /// # Safety
@@ -1010,7 +1012,8 @@ pub unsafe extern "C" fn mitsume_user_lexicon_remove(engine: *mut MitsumeEngine,
     })
 }
 
-/// The user chose the word of `reading` and `surface` (in a candidate, or a segment): one more use, at `now`
+/// The user chose the word of `reading` and `surface` (in a candidate, or a segment; an adjective in any of its forms):
+/// one more use, at `now`
 /// (seconds since 1970-01-01T00:00:00Z; 0 for the clock). *found says whether the word is registered.
 ///
 /// # Safety

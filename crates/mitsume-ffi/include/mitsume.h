@@ -264,7 +264,7 @@ void mitsume_dag_edge_list_free(MitsumeDagEdgeList *list);
 void mitsume_segment_list_free(MitsumeSegmentList *list);
 
 /*
- * User-registered words (nouns and fixed phrases). No retraining: a registered word is laid over the
+ * User-registered words (nouns, fixed phrases and adjectives). No retraining: a registered word is laid over the
  * dictionary lattice wherever its reading matches, as a dictionary-shaped edge of rank 0 with the median Mozc cost
  * of its kind (or the dictionary's own edge moved to rank 0 when it already has the surface), scored by pruner like
  * any edge plus a fixed bonus (mitsume_engine_set_user_scoring), and the best paths through it are always among the
@@ -283,7 +283,9 @@ void mitsume_segment_list_free(MitsumeSegmentList *list);
 #define MITSUME_USER_KIND_PRODUCT 4       /* 製品/作品 */
 #define MITSUME_USER_KIND_NOUN 5          /* 一般名詞 */
 #define MITSUME_USER_KIND_PHRASE 6        /* 固定句 */
-#define MITSUME_USER_KIND_COUNT 7
+#define MITSUME_USER_KIND_ADJECTIVE 7     /* 形容詞: registered in the form ending in い (違い); its other forms (違く, 違かっ,
+                                           * 違けれ, ...) come up too */
+#define MITSUME_USER_KIND_COUNT 8
 
 typedef struct {
     char *reading;                      /* hiragana, or the spelling (lower case) of a word typed in Latin letters */
@@ -316,7 +318,7 @@ int32_t mitsume_user_lexicon_add(MitsumeEngine *engine, const char *reading, con
 /* Removes the word; *removed says whether it was there. */
 int32_t mitsume_user_lexicon_remove(MitsumeEngine *engine, const char *reading, const char *surface, int32_t *removed);
 
-/* The user chose the word (in a candidate or a segment): one more use, at now (seconds since the epoch; 0 for the
+/* The user chose the word (in a candidate or a segment; an adjective in any of its forms): one more use, at now (seconds since the epoch; 0 for the
  * clock). *found says whether the word is registered. */
 int32_t mitsume_user_lexicon_record_use(MitsumeEngine *engine, const char *reading, const char *surface, int64_t now,
                                         int32_t *found);

@@ -49,7 +49,7 @@ use crate::prune::{self, PruneConfig, PrunedDag};
 use crate::style::{self, Style};
 use crate::romaji::{hira_to_kata, reading_of, Chunk, RomajiTable};
 use crate::self_cond;
-use crate::user_lexicon::{self, Scoring, UserLexicon};
+use crate::user_lexicon::{self, Form, Scoring, UserLexicon};
 
 /// Symbols typed as keys that are written full-width only (`EngineConfig::full_width_symbols`): (key, its kana).
 const FULL_WIDTH_KEYS: [(char, char); 4] = [('(', '（'), (')', '）'), ('!', '！'), ('?', '？')];
@@ -991,7 +991,7 @@ impl<B: Backend> Engine<B> {
             return false;
         }
         let user = &self.user;
-        let written = input_history::written(segments.iter().copied(), |r, s| user.get(r, s).map(|e| e.kind));
+        let written = input_history::written(segments.iter().copied(), |r, s| user.written_by(r, s).map(|e| e.kind));
         self.input_history.record(&written);
         true
     }
@@ -1018,7 +1018,7 @@ impl<B: Backend> Engine<B> {
     pub fn commit(&mut self, reading: &str, segments: &[Committed], now: Option<u64>) -> Result<()> {
         let now = now.unwrap_or_else(|| self.now());
         let user = &self.user;
-        let registered = self.history.commit(reading, segments, now, |r, s| user.get(r, s).is_some())?;
+        let registered = self.history.commit(reading, segments, now, |r, s| user.written_by(r, s).is_some())?;
         for (reading, surface) in registered {
             self.user.record_use(&reading, &surface, now);
         }
@@ -1119,6 +1119,10 @@ impl<B: Backend> Engine<B> {
     /// every matching position, adds a dictionary-shaped edge of rank 0 with its kind's median Mozc cost and no
     /// Sudachi cost, or promotes an existing dictionary edge with the same surface and span to rank 0. Returns which
     /// edges belong to the user lexicon and each edge's score bonus (`user_lexicon::bonus`).
+    ///
+    /// An adjective is laid over in all its forms (`user_lexicon::inflections`). They are short and turn up inside
+    /// other words, so one is the user's edge, with the bonus, only where it is surely the adjective
+    /// (`surely_adjective`). Elsewhere it is an edge like the dictionary's.
     fn overlay(&self, reading: &str, edges: &mut Vec<Edge>) -> (Vec<bool>, Vec<f32>) {
         let mut user = vec![false; edges.len()];
         let mut bonus = vec![0f32; edges.len()];
@@ -1134,9 +1138,10 @@ impl<B: Backend> Engine<B> {
         offsets.push(reading.len());
         let n = chars.len();
         let longest = self.user.max_reading_chars().min(n);
-        // (entry, start): the lexicon's order, then the position.
+        // (entry, start, length, the adjective's form if not the entry as registered): the lexicon's order, then the
+        // position.
         // Prune candidate lengths using each starting character's length bitmask so non-matching spans skip hashing.
-        let mut matches: Vec<(u32, usize)> = Vec::new();
+        let mut matches: Vec<(u32, usize, usize, Option<&Form>)> = Vec::new();
         for s in 0..n {
             let max_len = longest.min(n - s);
             let mut mask = self.user.length_mask_for(chars[s]);
@@ -1146,28 +1151,38 @@ impl<B: Backend> Engine<B> {
             while mask != 0 {
                 let len = mask.trailing_zeros() as usize + 1;
                 mask &= mask - 1;
-                matches.extend(self.user.with_reading(&reading[offsets[s]..offsets[s + len]]).iter().map(|&i| (i, s)));
+                let span = &reading[offsets[s]..offsets[s + len]];
+                matches.extend(self.user.with_reading(span).iter().map(|&i| (i, s, len, None)));
+                matches.extend(self.user.forms_with_reading(span).iter().map(|(i, form)| (*i, s, len, Some(form))));
             }
         }
         if matches.is_empty() {
             return (user, bonus);
         }
-        matches.sort_unstable();
+        matches.sort_unstable_by_key(|&(i, s, len, _)| (i, s, len));
         // Index existing edges by (start, end) once so duplicate detection is O(1) amortized instead of O(M * E).
         let mut by_span: FxHashMap<(u16, u16), Vec<usize>> = FxHashMap::default();
         by_span.reserve(edges.len() / 4);
         for (idx, edge) in edges.iter().enumerate() {
             by_span.entry((edge.start, edge.end)).or_default().push(idx);
         }
-        let now = self.now();
-        for (i, s) in matches {
+        // Decided over the dictionary's edges alone, before the user's join them: the lexicon's order does not matter.
+        let users: Vec<bool> = matches.iter().map(|&(i, s, len, form)| {
             let entry = &self.user.entries()[i as usize];
-            let (start, end) = (s as u16, (s + entry.reading.chars().count()) as u16);
+            entry.kind != user_lexicon::Kind::Adjective
+                || surely_adjective(edges, &by_span, &chars, &reading[offsets[s + len]..], s, s + len, entry, form)
+        }).collect();
+        let now = self.now();
+        for ((i, s, len, form), users) in matches.into_iter().zip(users) {
+            let entry = &self.user.entries()[i as usize];
+            let surface = form.map_or(entry.surface.as_str(), |f| f.surface.as_str());
+            let (start, end) = (s as u16, (s + len) as u16);
             let b = user_lexicon::bonus(entry, &self.config.user, now);
             let existing = by_span
                 .get(&(start, end))
-                .and_then(|indices| indices.iter().copied().find(|&e| edges[e].surface == entry.surface));
+                .and_then(|indices| indices.iter().copied().find(|&e| edges[e].surface == surface));
             match existing {
+                Some(_) if !users => {}
                 Some(e) => {
                     let edge = &mut edges[e];
                     if edge.kinds & KIND_DICT != 0 {
@@ -1175,17 +1190,18 @@ impl<B: Backend> Engine<B> {
                     } else if edge.kinds & KIND_SUDACHI != 0 {
                         edge.sudachi_rank = 0;
                     }
+                    // Two entries can write one edge (a noun, and an adjective's form): the larger bonus.
+                    bonus[e] = if user[e] { bonus[e].max(b) } else { b };
                     user[e] = true;
-                    bonus[e] = b;
                 }
                 None => {
                     let new_idx = edges.len();
                     edges.push(Edge {
-                        start, end, surface: entry.surface.clone(), kinds: KIND_DICT, mozc_rank: 0,
+                        start, end, surface: surface.to_string(), kinds: KIND_DICT, mozc_rank: 0,
                         mozc_cost: entry.kind.mozc_cost(), sudachi_rank: NO_RANK, sudachi_cost: -1,
                     });
-                    user.push(true);
-                    bonus.push(b);
+                    user.push(users);
+                    bonus.push(if users { b } else { 0.0 });
                     by_span.entry((start, end)).or_default().push(new_idx);
                 }
             }
@@ -2304,6 +2320,61 @@ fn kana_span_path(conversion: &Conversion, start: usize, end: usize, katakana: b
     Some((target, path))
 }
 
+/// Whether `start..end` of the reading (`chars`, then `rest`) is surely the adjective `entry` in `form` (None: as
+/// registered), so that it may have the user's bonus. A form goes on as one (`Form::goes_on_with`), and the dictionary
+/// does not have it first already (違い: 間違い would be ま違い). Nor may words commoner than the adjective (`by_span`:
+/// `edges` by their span) read across its ends:
+/// - a word begun before it, a particle and a word: どっち | が | 勝っ | た, not どっ | 違かっ | た;
+/// - a verb begun before it and たい: 会い | たかっ | た, not あ | イタかっ | た;
+/// - a noun that reads as the form, and one that begins with what the form goes on with: 地学 | テスト, not 違く | テスト.
+///   After such a noun って is no sign of the form either (地学って).
+#[allow(clippy::too_many_arguments)]
+fn surely_adjective(edges: &[Edge], by_span: &FxHashMap<(u16, u16), Vec<usize>>, chars: &[char], rest: &str, start: usize,
+                    end: usize, entry: &user_lexicon::Entry, form: Option<&Form>) -> bool {
+    let follows = match form {
+        Some(form) => match form.goes_on_with(rest) {
+            Some(follows) => follows,
+            None => return false,
+        },
+        None => "",
+    };
+    let cost = entry.kind.mozc_cost();
+    let common = |e: &Edge| e.kinds & KIND_DICT != 0 && e.mozc_cost < cost;
+    let any = |start: usize, end: usize, is: &dyn Fn(&Edge) -> bool| {
+        by_span.get(&(start as u16, end as u16)).is_some_and(|indices| indices.iter().any(|&e| is(&edges[e])))
+    };
+    let surface = form.map_or(entry.surface.as_str(), |f| f.surface.as_str());
+    if any(start, end, &|e| e.surface == surface && e.kinds & KIND_DICT != 0 && e.mozc_rank == 0) {
+        return false;
+    }
+    let noun = form.is_some_and(|f| any(start, end, &|e| common(e) && !e.surface.ends_with(f.ending)));
+    if noun && follows == "って" {
+        return false;
+    }
+    let hiragana = |c: char| ('\u{3041}'..='\u{3096}').contains(&c);
+    !edges.iter().filter(|e| common(e)).any(|word| {
+        let (from, to) = (word.start as usize, word.end as usize);
+        if from == end {
+            return noun && to >= end + 3 && to > end + follows.chars().count() && !word.surface.chars().any(hiragana);
+        }
+        if from >= start || to <= start || to >= end {
+            return false;
+        }
+        match chars[to] {
+            'が' | 'は' | 'も' | 'を' | 'に' | 'と' | 'の' | 'で' | 'へ' => {
+                to + 1 == end || any(to + 1, end, &|e| e.kinds & (KIND_DICT | KIND_SUDACHI) != 0)
+            }
+            // a verb's stem, written with its last kana (会い, 食べ)
+            'た' => {
+                let last = chars[to - 1];
+                "いきぎしちにびみりえけげせてねべめれ".contains(last) && word.surface.ends_with(last)
+                    && !word.surface.chars().all(hiragana) && any(to, end, &common)
+            }
+            _ => false,
+        }
+    })
+}
+
 /// `tops` as candidates, best first by their CRF scores (ties keep their order: the top K's, then the paths through
 /// English words, then those through the user's words), each marked if its path writes an English word or keys as
 /// typed, and if it writes one of the user's words (or its text is one a path through the user's words writes:
@@ -2360,12 +2431,16 @@ mod tests {
     }
 
     fn engine_with(config: EngineConfig) -> Result<Engine<Fake>> {
-        let entries: &[(&str, &[(&str, i32)])] = &[
+        engine_over(&[
             ("かんじ", &[("漢字", 1000), ("感じ", 2000)]),
             ("へんかん", &[("変換", 1000), ("返還", 2000)]),
             ("かん", &[("缶", 1000)]),
             ("じへん", &[("事変", 1500)]),
-        ];
+        ], config)
+    }
+
+    /// The test engine over this dictionary.
+    fn engine_over(entries: &[(&str, &[(&str, i32)])], config: EngineConfig) -> Result<Engine<Fake>> {
         let lexicon = Lexicon::new(Dictionary::from_bytes(for_tests(entries)).unwrap());
         let chars: Vec<String> = "かんじへ漢字感変換返還缶事".chars().map(String::from).collect();
         Engine::new(lexicon, Vocab::from_chars(&chars), Fake, config)
@@ -2907,6 +2982,73 @@ mod tests {
         let kanji_feel = candidates.iter().find(|c| c.text == "感じ").unwrap();
         assert_eq!(kanji.score, kanji_feel.score);
         assert!(kanji_feel.user && !kanji.user);
+    }
+
+    #[test]
+    fn an_adjectives_forms_are_the_users_only_where_they_are_surely_the_adjective() {
+        let mut engine = engine_over(&[
+            ("ちがい", &[("違い", 1107)]), ("どっち", &[("どっち", 2000)]), ("かっ", &[("勝っ", 2000)]), ("た", &[("た", 500)]),
+            ("けっち", &[("ケッチ", 9000)]), ("ちがく", &[("地学", 5000)]), ("てすと", &[("テスト", 3000)]), ("てこ", &[("梃子", 5000)]),
+            ("あい", &[("会い", 2000)]), ("はか", &[("果か", 2000)]), ("たかっ", &[("たかっ", 1000)]),
+        ], EngineConfig::default()).unwrap();
+        for (reading, surface) in [("ちがい", "違い"), ("いたい", "イタい"), ("えもい", "エモい")] {
+            engine.user_lexicon_mut().add(registered(reading, surface, UserKind::Adjective)).unwrap();
+        }
+        // the edges of `surface` in the lattice of `reading`: (start, end, the user's)
+        let laid = |reading: &str, surface: &str| -> Vec<(u16, u16, bool)> {
+            let (_, edges, user) = engine.user_lattice(reading);
+            edges.iter().zip(user).filter(|(e, _)| e.surface == surface).map(|(e, u)| (e.start, e.end, u)).collect()
+        };
+        // before what it goes on with
+        assert_eq!(laid("ちがかった", "違かっ"), [(0, 4, true)]);
+        assert_eq!(laid("ちがくて", "違く"), [(0, 3, true)]);
+        // a word of its own there (地学): an edge like the dictionary's
+        assert_eq!(laid("ちがく", "違く"), [(0, 3, false)]);
+        assert_eq!(laid("ちがくぶ", "違く"), [(0, 3, false)]);
+        // どっち | が | 勝っ | た; but a word rarer than the adjective does not count
+        assert_eq!(laid("どっちがかった", "違かっ"), [(2, 6, false)]);
+        assert_eq!(laid("けっちがかった", "違かっ"), [(2, 6, true)]);
+        // 地学 | テスト, 地学 | って; but て alone, or with a word of two characters, is the adjective's
+        assert_eq!(laid("ちがくてすと", "違く"), [(0, 3, false)]);
+        assert_eq!(laid("ちがくって", "違く"), [(0, 3, false)]);
+        assert_eq!(laid("ちがくてこまる", "違く"), [(0, 3, true)]);
+        // no noun reads as えもく
+        assert_eq!(laid("えもくてすと", "エモく"), [(0, 3, true)]);
+        assert_eq!(laid("えもくって", "エモく"), [(0, 3, true)]);
+        // 会い | たかっ | た, a verb and たい; はか is no verb's stem
+        assert_eq!(laid("あいたかった", "イタかっ"), [(1, 5, false)]);
+        assert_eq!(laid("いたかった", "イタかっ"), [(0, 4, true)]);
+        assert_eq!(laid("はいたかった", "イタかっ"), [(1, 5, true)]);
+        // the dictionary has 違い first: its edge, as it is
+        let (_, edges, user) = engine.user_lattice("ちがい");
+        let (_, plain) = engine.lexicon().lattice("チガイ");
+        assert_eq!(edges, plain);
+        assert!(user.iter().all(|&u| !u));
+        // a form committed is a use of the word
+        engine.commit("ちがくて", &[segment(0, 3, "違く", false), segment(3, 4, "て", false)], Some(7)).unwrap();
+        assert_eq!(engine.user_lexicon().get("ちがい", "違い").unwrap().count, 1);
+        assert!(engine.history().get("ちがく", "違く").is_none());
+    }
+
+    #[test]
+    fn the_order_the_words_are_registered_in_does_not_change_an_adjectives_edge() {
+        // どっち is the user's phrase, not the dictionary's: it takes nothing from 違かっ, before it or after
+        let words = [registered("どっち", "ドッチ", UserKind::Phrase), registered("ちがい", "違い", UserKind::Adjective),
+                     Entry { count: 3, ..registered("ちがかっ", "違かっ", UserKind::Noun) }];
+        let laid = |order: [usize; 3]| {
+            let engine = user_engine(&order.map(|i| words[i].clone()), Scoring::default());
+            let (reading, mut edges) = engine.lexicon().lattice("ドッチガカッタ");
+            let (user, bonus) = engine.overlay(&reading, &mut edges);
+            let mut laid: Vec<(String, bool, u32)> = edges.iter().zip(user).zip(bonus).filter(|((_, u), _)| *u)
+                .map(|((e, u), b)| (e.surface.clone(), u, b.to_bits())).collect();
+            laid.sort();
+            laid
+        };
+        let first = laid([0, 1, 2]);
+        assert_eq!(first.iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["ドッチ", "違かっ"]);
+        for order in [[0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            assert_eq!(laid(order), first, "{order:?}");
+        }
     }
 
     #[test]

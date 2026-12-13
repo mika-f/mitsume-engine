@@ -424,6 +424,7 @@ fn registers_words_and_offers_them() {
         assert_eq!(mitsume_user_lexicon_add(engine, kanji.as_ptr(), kanji_user.as_ptr(), 99, 0, 0), MITSUME_ERROR_INVALID_ARGUMENT);
         assert_eq!(mitsume_user_lexicon_count(engine), 2);
         assert_eq!(CStr::from_ptr(mitsume_user_kind_name(MITSUME_USER_KIND_PRODUCT)).to_str().unwrap(), "製品/作品");
+        assert_eq!(CStr::from_ptr(mitsume_user_kind_name(MITSUME_USER_KIND_ADJECTIVE)).to_str().unwrap(), "形容詞");
         assert!(mitsume_user_kind_name(MITSUME_USER_KIND_COUNT).is_null());
 
         // the registered word leads (the default bonus), marked as the user's

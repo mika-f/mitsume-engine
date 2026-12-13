@@ -1802,6 +1802,8 @@ pub struct MitsumeThreeTierConfig {
     pub prior_weight: f32,
     pub finalist_gap: f32,
     pub max_finalists: u32,
+    pub has_exact_pruner_weight: bool,
+    pub exact_pruner_weight: f32,
 }
 
 #[repr(C)]
@@ -1962,7 +1964,7 @@ pub unsafe extern "C" fn mitsume_conversion_fuse_three_tier(
             rev_gate: raw_cfg.rev_gate,
             verify_gate: raw_cfg.verify_gate,
             prior_weight: raw_cfg.prior_weight,
-            exact_pruner_weight: None,
+            exact_pruner_weight: raw_cfg.has_exact_pruner_weight.then_some(raw_cfg.exact_pruner_weight),
             finalist_gap: raw_cfg.finalist_gap,
             max_finalists: raw_cfg.max_finalists as usize,
         };

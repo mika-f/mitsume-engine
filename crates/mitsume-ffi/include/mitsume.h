@@ -655,6 +655,10 @@ typedef struct {
     float prior_weight;
     float finalist_gap;
     uint32_t max_finalists;
+    /* Tier-3 exact reranking: when true, adds exact_pruner_weight * the pruner's CRF path score in place of
+     * prior_weight * the fused score (config.json "exact_pruner_weight": mitsume-v1-nano). */
+    bool has_exact_pruner_weight;
+    float exact_pruner_weight;
 } MitsumeThreeTierConfig;
 
 typedef struct {

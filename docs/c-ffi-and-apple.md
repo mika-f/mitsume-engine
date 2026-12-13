@@ -151,6 +151,7 @@ All strings are NUL-terminated UTF-8. Every function returns `MITSUME_OK` (`0`) 
      - `eval_exact_forward(ctx, const MitsumeExactForwardPlan *plan, float *out_sums)`
      - `eval_exact_reverse(ctx, const MitsumeExactReversePlan *plan, float *out_rev, float *out_ctx)`
    - Rust handles Early-Exit, DAG-prefix KV reuse planning, Tier-1 Forward DAG, Tier-2 Reverse DAG, Tier-3 Exact Prefix-Trie verification, and exact Semi-Markov CRF fusion.
+   - Fill `MitsumeThreeTierConfig` from the model's `config.json` (`lm.shared` / `lm.fwd`). Where it has `exact_pruner_weight` (`mitsume-v1-nano`), set `has_exact_pruner_weight` and `exact_pruner_weight`; where `shared_bidir` is `false`, set `MitsumeLmBackend.has_reverse` to `false`.
    - Keep Rust's KV cache metadata synchronized with your backend via `mitsume_engine_mark_lm_prefix_cached` (after context prefill) and `mitsume_engine_clear_lm_cache` (when clearing KV).
 
 4. **Live-Typing `O(1)` Prefix-Window Promotion**:

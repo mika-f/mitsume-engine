@@ -321,6 +321,11 @@ impl Conversion {
         &self.candidates
     }
 
+    /// Replaces the whole-reading candidates (`lm_plan::run_three_tier` adds some to those of `fuse_dag_lm`).
+    pub(crate) fn set_candidates(&mut self, candidates: Vec<Candidate>) {
+        self.candidates = candidates;
+    }
+
     /// The connected pruned DAG (`T_prune = 1.25`, homophone-safe), if computed.
     pub fn pruned_dag(&self) -> Option<&PrunedDag> {
         self.pruned_dag.as_ref()

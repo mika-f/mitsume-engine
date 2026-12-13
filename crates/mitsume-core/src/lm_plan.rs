@@ -1241,7 +1241,7 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
         Ok(res)
     };
 
-    let run_tier3 = |conv: &Conversion,
+    let run_tier3 = |conv: &mut Conversion,
                      mut bi_fused: Vec<Candidate>,
                      fwd_time: &mut Duration,
                      rev_time: &mut Duration,
@@ -1251,7 +1251,6 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
             bi_fused.truncate(limit);
             return Ok((bi_fused, None));
         }
-        let orig_len = bi_fused.len();
         let cap_n = bi_fused.len().min(eff_max_finalists.max(2));
         let top_score = bi_fused[0].score;
         let mut n = 2usize;
@@ -1261,7 +1260,6 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
         // Long-sentence Uncertain-Span Cartesian Product augmentation:
         // On long sentences (>=20 active kana) with 2-3 independent uncertain spans, K-best beam can starve the global
         // optimum. Splice top-2 alternatives on up to 3 uncertain spans of bi_fused[0] into Exact Tier-3 verification.
-        let mut synthetic_count = 0usize;
         if is_long && !bi_fused[0].path.is_empty() {
             if let (Some(dag), Some(fm)) = (conv.pruned_dag(), conv.fused_marginals()) {
                 let top_path = &bi_fused[0].path;
@@ -1316,12 +1314,15 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
                             });
                         }
                     }
-                    synthetic_count = injected.len();
-                    if synthetic_count > 0 {
-                        let tail = bi_fused.split_off(n);
+                    if !injected.is_empty() {
+                        // One the K-best has past the finalists moves up: no spelling is there twice.
+                        let mut tail = bi_fused.split_off(n);
+                        tail.retain(|c| !seen.contains(&c.text));
                         bi_fused.extend(injected);
+                        n = bi_fused.len();
                         bi_fused.extend(tail);
-                        n += synthetic_count;
+                        // They are the conversion's candidates too: the caller splits and edits them by `order`.
+                        conv.set_candidates(bi_fused.clone());
                     }
                 }
             }
@@ -1377,7 +1378,7 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
             let mut c = bi_fused[idx].clone();
             c.score = sc;
             out.push(c);
-            order.push(idx.min(orig_len.saturating_sub(1)));
+            order.push(idx);
         }
         if bi_fused.len() > n {
             let floor = out.last().map_or(0.0, |c| c.score) - 1.0;
@@ -1385,12 +1386,12 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
                 let mut c = rem.clone();
                 c.score = floor - off as f32 * 0.01;
                 out.push(c);
-                order.push((n - synthetic_count + off).min(orig_len.saturating_sub(1)));
+                order.push(n + off);
             }
         }
         out.truncate(limit);
         order.truncate(limit);
-        Ok((out, if synthetic_count > 0 { None } else { Some(order) }))
+        Ok((out, Some(order)))
     };
 
     let (candidates, order) = if has_rev && cfg.rev_gate.is_finite() {
@@ -1471,6 +1472,104 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dictionary::{for_tests, Dictionary};
+    use crate::engine::EngineConfig;
+    use crate::features::{Inputs, EDGE_FEATURES};
+    use crate::lexicon::{Lexicon, KIND_DICT};
+
+    /// Dictionary words score their length less 1 (less 0.5 per rank), other edges -1; no transitions.
+    struct FakePruner;
+
+    impl Backend for FakePruner {
+        fn rank(&self) -> usize {
+            1
+        }
+        fn bos(&self) -> &[f32] {
+            &[0.0]
+        }
+        fn eos(&self) -> &[f32] {
+            &[0.0]
+        }
+        fn pruner(&mut self, inputs: &Inputs, phi: &mut [f32], left: &mut [f32], right: &mut [f32])
+            -> std::result::Result<(), String> {
+            for (e, f) in inputs.feats.iter().enumerate() {
+                let [start, end, kinds, rank, ..]: [i32; EDGE_FEATURES] = *f;
+                phi[e] = if kinds as u8 & KIND_DICT != 0 { (end - start) as f32 - 1.0 - 0.5 * rank as f32 } else { -1.0 };
+            }
+            left.fill(0.0);
+            right.fill(0.0);
+            Ok(())
+        }
+    }
+
+    /// Over the DAG, a bigram model under which 漢字 goes with 変換 and 感じ with 返還 only, and kana are unlikely; on
+    /// whole candidates, one that likes 感じ変換 best.
+    struct FakeLm {
+        vocab: Vocab,
+    }
+
+    impl LmBackend for FakeLm {
+        fn max_context(&self) -> usize {
+            120
+        }
+        fn rev_max_context(&self) -> usize {
+            0
+        }
+        fn rev_bos(&self) -> i32 {
+            0
+        }
+        fn has_reverse(&self) -> bool {
+            false
+        }
+        fn eval_dag_forward(&mut self, plan: &ForwardDagPlan) -> std::result::Result<Vec<f32>, String> {
+            let id = |c: char| self.vocab.id(c) as i32;
+            let score = |row: i32, next: i32| {
+                let previous = if row == 0 { -1 } else { plan.dag_toks[row as usize - 1] };
+                let apart = [(id('字'), id('返')), (id('じ'), id('変'))].contains(&(previous, next));
+                let word = next == EOS as i32 || "漢字感変換返還".chars().any(|c| id(c) == next)
+                    || (previous, next) == (id('感'), id('じ'));
+                if apart || !word { -20.0 } else { 0.0 }
+            };
+            Ok(plan.q_rows.iter().zip(&plan.q_toks).map(|(&row, &next)| score(row, next)).collect())
+        }
+        fn eval_dag_reverse(&mut self, _plan: &ReverseDagPlan) -> std::result::Result<Vec<f32>, String> {
+            unreachable!()
+        }
+        fn eval_exact_forward(&mut self, plan: &ExactForwardPlan) -> std::result::Result<Vec<f32>, String> {
+            let liked = ['じ', '変'].map(|c| self.vocab.id(c) as i32);
+            Ok(plan.targets.chunks(plan.max_c).map(|c| 10.0 * c.windows(2).filter(|w| *w == liked).count() as f32).collect())
+        }
+        fn eval_exact_reverse(&mut self, _plan: &ExactReversePlan) -> std::result::Result<(Vec<f32>, Vec<f32>), String> {
+            unreachable!()
+        }
+    }
+
+    /// The spellings a long reading's exact verification puts together itself (here 感じ変換, which the K-best leaves
+    /// far behind) are the conversion's like the others: each candidate splits into segments that spell it, and none
+    /// is there twice.
+    #[test]
+    fn every_candidate_of_a_long_reading_splits_into_its_own_segments() {
+        let entries: &[(&str, &[(&str, i32)])] =
+            &[("かんじ", &[("漢字", 1000), ("感じ", 2000)]), ("へんかん", &[("変換", 1000), ("返還", 2000)])];
+        let vocab = || Vocab::from_chars(&"かんじへ漢字感変換返還缶事".chars().map(String::from).collect::<Vec<_>>());
+        let lexicon = Lexicon::new(Dictionary::from_bytes(for_tests(entries)).unwrap());
+        let mut engine = Engine::new(lexicon, vocab(), FakePruner, EngineConfig::default()).unwrap();
+        for limit in [5, 20, 1000] {
+            let mut conversion = engine.open("", &"かんじへんかん".repeat(3), limit).unwrap();
+            let fused = run_three_tier(&engine, &mut conversion, "", limit, ThreeTierConfig::default(),
+                                       &mut ForwardDagCache::default(), &mut FakeLm { vocab: vocab() }).unwrap();
+            assert!(fused.candidates[0].text.contains("感じ変換"), "{:?}", fused.candidates[0].text);
+            let texts: std::collections::HashSet<&str> = fused.candidates.iter().map(|c| c.text.as_str()).collect();
+            assert_eq!(texts.len(), fused.candidates.len(), "limit {limit}: a spelling is there twice");
+            for (i, candidate) in fused.candidates.iter().enumerate() {
+                let index = fused.order.as_ref().map_or(i, |order| order[i]);
+                let segments = conversion.candidate_segments(index)
+                    .unwrap_or_else(|e| panic!("limit {limit}, candidate {i} of {}: {e}", fused.candidates.len()));
+                let spelled: String = segments.iter().map(|s| conversion.text(&s.edges)).collect();
+                assert_eq!(spelled, candidate.text, "limit {limit}, candidate {i}");
+            }
+        }
+    }
 
     #[test]
     fn early_exit_and_expected_positions() {

@@ -49,6 +49,7 @@ use crate::prune::{self, PruneConfig, PrunedDag};
 use crate::style::{self, Style};
 use crate::romaji::{hira_to_kata, reading_of, Chunk, RomajiTable};
 use crate::self_cond;
+use crate::single_kanji;
 use crate::user_lexicon::{self, Form, Scoring, UserLexicon};
 
 /// Symbols typed as keys that are written full-width only (`EngineConfig::full_width_symbols`): (key, its kana).
@@ -192,6 +193,10 @@ const ENGLISH_NUMBER_MARGIN: f32 = 10.0;
 /// Ghost Ruby) while letting the user pick any alternative from the candidate list in curated order.
 const SYMBOL_ALT_MARGIN: f32 = 10.0;
 
+/// A single kanji the lattice lacks (`single_kanji`) is offered this far below the lowest of the span's other
+/// candidates: chosen by the user only, and even hundreds of them take no share worth showing.
+const SINGLE_KANJI_MARGIN: f32 = 10.0;
+
 /// Where the last conversion's time went (`Engine::last_timing`), for profiling: the engine's own parts and the time
 /// inside the backend's calls.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -220,7 +225,8 @@ pub struct Candidate {
     /// The score of the candidate's best path in the CRF (over its span, for a segment's candidate): candidates are
     /// best first by it.
     pub score: f32,
-    /// The edges of that path, as indices into the conversion's lattice.
+    /// The edges of that path, as indices into the conversion's lattice. Always empty for a single kanji the lattice
+    /// lacks (`single_kanji`): choosing it gives the segment an edge, not the candidate.
     pub path: Vec<u32>,
     /// Whether that path writes an English word, or keys as typed.
     pub english: bool,
@@ -231,11 +237,14 @@ pub struct Candidate {
     pub partial: bool,
 }
 
-/// One offered candidate for a segment/span: its chosen `prefix` edges, plus `tail` edges covering the remainder
-/// `[prefix.end, span.end)` when this is a partial prefix candidate (empty for full-span candidates).
-struct OfferedItem {
-    prefix: Vec<u32>,
-    tail: Vec<u32>,
+/// One offered candidate for a segment/span.
+#[derive(Clone)]
+enum OfferedItem {
+    /// Its chosen `prefix` edges, plus `tail` edges covering the remainder `[prefix.end, span.end)` when this is a
+    /// partial prefix candidate (empty for full-span candidates).
+    Edges { prefix: Vec<u32>, tail: Vec<u32> },
+    /// A single kanji the lattice lacks, for the whole span.
+    Kanji(char),
 }
 
 /// The last segment range whose candidates were offered, tracked across preview selections so the caller can move
@@ -245,6 +254,8 @@ struct OfferedSpan {
     last: usize,
     single_unit: bool,
     items: Vec<OfferedItem>,
+    /// The best of the span's other candidates, which a single kanji chosen for the span is shaped like.
+    kanji_shape: Vec<u32>,
 }
 
 /// Part of the reading converted as one unit: lattice positions [start, end), spelled by `edges`. The positions are
@@ -295,6 +306,9 @@ pub struct Conversion {
     width: Vec<(u32, u32)>,
     /// The edges of the usual lattice come first; English words, keys as typed and their bridges after them.
     usual: usize,
+    /// The edges of the single kanji chosen so far (`single_kanji`), in ascending order. No search goes through them,
+    /// so that what is offered and converted again does not depend on what was chosen before.
+    kanji_edges: Vec<u32>,
     /// The reading positions around each lattice position: the same twice, or for a position inside a romaji chunk,
     /// the chunk's start and end (empty when the lattice positions are the reading's).
     reading_positions: Vec<(usize, usize)>,
@@ -391,7 +405,8 @@ impl Conversion {
     /// What committing this conversion teaches the confirmed history (`Engine::commit`): the segments being edited
     /// (after `split`; candidate 0's path before it), or with `candidate`, that whole candidate's path, as reading
     /// spans and spellings, each marked `chosen` unless the first candidate spells its span the same way (breaking
-    /// at both of its ends). Segments with English words, keys as typed or their bridges are left out.
+    /// at both of its ends). Segments with English words, keys as typed or their bridges are left out, and those with
+    /// what the candidates add to the lattice (numbers read in English, symbols, single kanji).
     pub fn committed(&self, candidate: Option<usize>) -> Result<Vec<Committed>> {
         let first = &self.candidates.first().ok_or_else(|| invalid("no candidates"))?.path;
         let segments = match candidate {
@@ -465,13 +480,20 @@ impl Conversion {
         if first > last || last >= self.segments.len() {
             return Err(invalid("no such segments"));
         }
-        let (prefix, tail, single_unit) = match &self.offered {
+        let (item, single_unit, kanji_shape) = match &self.offered {
             Some(o) if o.first == first && o.last == last => {
                 let item = o.items.get(candidate)
                     .ok_or_else(|| invalid("choose among the candidates last offered for that segment"))?;
-                (item.prefix.clone(), item.tail.clone(), o.single_unit)
+                (item.clone(), o.single_unit, o.kanji_shape.clone())
             }
             _ => return Err(invalid("choose among the candidates last offered for that segment")),
+        };
+        let (prefix, tail) = match item {
+            OfferedItem::Edges { prefix, tail } => (prefix, tail),
+            OfferedItem::Kanji(kanji) => {
+                let (start, end) = (self.segments[first].start, self.segments[last].end);
+                (vec![self.kanji_edge(start, end, kanji, &kanji_shape)], Vec::new())
+            }
         };
         let replacement: Vec<Segment> = if !tail.is_empty() {
             let p_start = self.starts[prefix[0] as usize] as usize;
@@ -521,12 +543,17 @@ impl Conversion {
         }
         let left = self.left_row(template_edge);
         let right = self.right_row(template_edge);
+        self.push_edge(start, end, surface.to_string(), phi_score, &left, &right)
+    }
+
+    /// Adds an edge the lattice lacks, after its own (`usual`).
+    fn push_edge(&mut self, start: usize, end: usize, surface: String, phi: f32, left: &[f32], right: &[f32]) -> u32 {
         self.starts.push(start as u16);
         self.ends.push(end as u16);
-        self.surfaces.push(surface.to_string());
-        self.phi.push(phi_score);
-        self.left.extend_from_slice(&left);
-        self.right.extend_from_slice(&right);
+        self.surfaces.push(surface);
+        self.phi.push(phi);
+        self.left.extend_from_slice(left);
+        self.right.extend_from_slice(right);
         self.user.push(false);
         self.pass_only.push(false);
         self.mozc_rank.push(NO_RANK);
@@ -544,6 +571,12 @@ impl Conversion {
             self.words.push(false);
         }
         (self.surfaces.len() - 1) as u32
+    }
+
+    /// The reading of lattice positions [start, end) (None where one is inside a romaji chunk: no reading is theirs).
+    fn whole_reading(&self, start: usize, end: usize) -> Option<String> {
+        let (start, end) = self.whole_reading_span(start, end)?;
+        Some(self.reading.chars().skip(start).take(end - start).collect())
     }
 
     fn whole_reading_span(&self, start: usize, end: usize) -> Option<(usize, usize)> {
@@ -717,13 +750,10 @@ impl Conversion {
     /// shaped like the segment's own spelling with its score less `ENGLISH_NUMBER_MARGIN` (they teach the history
     /// nothing: they come after the usual edges).
     fn english_number_edges(&mut self, segment: &Segment) -> Vec<u32> {
-        // (inside a romaji chunk, the span is not the reading's)
-        let whole = |p: usize| self.reading_positions.get(p).is_none_or(|&(before, after)| before == after);
-        if segment.edges.is_empty() || !whole(segment.start) || !whole(segment.end) {
+        if segment.edges.is_empty() {
             return Vec::new();
         }
-        let (start, end) = self.reading_span(segment.start, segment.end);
-        let reading: String = self.reading.chars().skip(start).take(end - start).collect();
+        let Some(reading) = self.whole_reading(segment.start, segment.end) else { return Vec::new() };
         let Some(spellings) = english_numbers::spellings(&reading) else { return Vec::new() };
         let none = vec![0.0; self.rank];
         let own = path_score(&self.phi, &self.left, &self.right, self.rank, &none, &none, &segment.edges);
@@ -735,21 +765,32 @@ impl Conversion {
             if let Some(edge) = found {
                 return edge as u32;
             }
-            self.starts.push(segment.start as u16);
-            self.ends.push(segment.end as u16);
-            self.surfaces.push(text);
-            self.phi.push(own - ENGLISH_NUMBER_MARGIN);
-            self.left.extend_from_slice(&left);
-            self.right.extend_from_slice(&right);
-            self.user.push(false);
-            self.pass_only.push(false);
-            self.mozc_rank.push(NO_RANK);
-            self.sudachi_rank.push(NO_RANK);
-            if !self.words.is_empty() {
-                self.words.push(false);
-            }
-            (self.surfaces.len() - 1) as u32
+            self.push_edge(segment.start, segment.end, text, own - ENGLISH_NUMBER_MARGIN, &left, &right)
         }).collect()
+    }
+
+    /// The edge that spells lattice positions [start, end) as `kanji`, which the lattice lacks, shaped like `shape` (a
+    /// path over them, not empty) and scored `SINGLE_KANJI_MARGIN` below it: the one from when it was last chosen, if
+    /// that was the same.
+    fn kanji_edge(&mut self, start: usize, end: usize, kanji: char, shape: &[u32]) -> u32 {
+        let none = vec![0.0; self.rank];
+        let phi = path_score(&self.phi, &self.left, &self.right, self.rank, &none, &none, shape) - SINGLE_KANJI_MARGIN;
+        let (left, right) = (self.left_row(*shape.last().unwrap()), self.right_row(shape[0]));
+        let same = |&edge: &u32| {
+            let e = edge as usize;
+            (self.starts[e] as usize, self.ends[e] as usize) == (start, end) && self.surfaces[e].chars().eq([kanji])
+                && self.phi[e] == phi && self.left_row(edge) == left && self.right_row(edge) == right
+        };
+        if let Some(edge) = self.kanji_edges.iter().copied().find(same) {
+            return edge;
+        }
+        let edge = self.push_edge(start, end, kanji.to_string(), phi, &left, &right);
+        self.kanji_edges.push(edge);
+        edge
+    }
+
+    fn is_kanji_edge(&self, edge: usize) -> bool {
+        self.kanji_edges.binary_search(&(edge as u32)).is_ok()
     }
 
     fn left_row(&self, edge: u32) -> Vec<f32> {
@@ -1337,7 +1378,7 @@ impl<B: Backend> Engine<B> {
         let rank = self.backend.rank();
         let mut conversion = Conversion {
             reading: String::new(), length, rank, k, starts: vec![], ends: vec![], surfaces: vec![], phi: vec![], left: vec![], right: vec![],
-            words: vec![], user: vec![], pass_only: vec![], mozc_rank: vec![], sudachi_rank: vec![], bonus: vec![], saved_bonus: vec![], style_sensitive: vec![], width: vec![], usual: 0, reading_positions: vec![],
+            words: vec![], user: vec![], pass_only: vec![], mozc_rank: vec![], sudachi_rank: vec![], bonus: vec![], saved_bonus: vec![], style_sensitive: vec![], width: vec![], usual: 0, kanji_edges: vec![], reading_positions: vec![],
             candidates: vec![], pruned_dag: None, fused_marginals: None, segments: vec![], offered: None,
             context_brackets: brackets::BracketStack::from_context(context),
         };
@@ -1998,7 +2039,8 @@ impl<B: Backend> Engine<B> {
             }
             let allowed = |e: usize| {
                 let (s, t) = (starts[e] as usize, ends[e] as usize);
-                if t <= start || s >= end { true } else if inside(e) { c.user[e] } else { false }
+                let fits = if t <= start || s >= end { true } else if inside(e) { c.user[e] } else { false };
+                fits && !c.is_kanji_edge(e)
             };
             let span = Span { range: 0..c.length, first: self.backend.bos(), last: self.backend.eos(), allowed: &allowed, words: c.words() };
             let beam = self.config.beam.max(EngineConfig::default().beam);
@@ -2012,18 +2054,20 @@ impl<B: Backend> Engine<B> {
         Ok(candidates)
     }
 
-    /// Up to `k` candidates for segment `index` (`k == 0`: all lattice candidates), with the segments around it as they
+    /// Up to `k` candidates for segment `index` (`k == 0`: all there are), with the segments around it as they
     /// are: full-span candidates best first (`partial == false`), followed by Apple IME-style prefix candidates
     /// (`partial == true`) ranked by their full-span CRF fit. `Conversion::choose` picks one.
     pub fn segment_candidates(&mut self, conversion: &mut Conversion, index: usize, k: usize) -> Result<Vec<Candidate>> {
         self.span_candidates(conversion, index, index, k)
     }
 
-    /// Up to `k` candidates for segments `first..=last` (`k == 0`: all lattice candidates), with the segments around
-    /// them as they are:
+    /// Up to `k` candidates for segments `first..=last` (`k == 0`: all there are), with the segments around them as
+    /// they are:
     /// 1. Full-span candidates (`partial == false`): every full-span single-edge word in the lattice plus top
     ///    high-scoring multi-edge whole-span spellings (plus the current spelling, full-span kana, and English-number
-    ///    digits), ranked best first by CRF score.
+    ///    digits), ranked best first by CRF score, then the single kanji with the span's reading that the lattice
+    ///    lacks (`single_kanji`), scored below them all. Those the user typed before (the input history) go before
+    ///    the words not at the front.
     /// 2. Prefix candidates (`partial == true`): non-passthrough prefix words starting at `segments[first].start` and
     ///    ending strictly before `segments[last].end`, ranked by `prefix + best remainder` CRF score so natural split
     ///    points (e.g. `なる` in `なるほど`, `ご` in `ごふじん`) appear next without combinatorial explosion.
@@ -2041,6 +2085,11 @@ impl<B: Backend> Engine<B> {
             .flat_map(|s| s.edges.iter().copied())
             .collect();
         let combined = Segment { start, end, edges: current_edges };
+        // the single kanji the span is spelled as, if it is one the lattice lacks: listed among the others like it
+        let current_kanji = match combined.edges[..] {
+            [edge] if conversion.is_kanji_edge(edge as usize) => conversion.surfaces[edge as usize].chars().next(),
+            _ => None,
+        };
         let digits = conversion.english_number_edges(&combined);
         let (symbol_edges, inferred_close) = conversion.symbol_expansion_edges(&combined, first);
         let c = &*conversion;
@@ -2056,7 +2105,7 @@ impl<B: Backend> Engine<B> {
             range: start..end,
             first: &first_vec,
             last: &last_vec,
-            allowed: &|_| true,
+            allowed: &|e| !c.is_kanji_edge(e),
             words: c.words(),
         };
         let beam = if k == 0 {
@@ -2074,7 +2123,7 @@ impl<B: Backend> Engine<B> {
         // synthesized English-number digits after them).
         let mut full_tops = structured.full;
         let current = c.text(&combined.edges);
-        if !full_tops.iter().any(|(text, _, _)| *text == current) {
+        if current_kanji.is_none() && !full_tops.iter().any(|(text, _, _)| *text == current) {
             let score = path_score(&c.phi, &c.left, &c.right, c.rank, &first_vec, &last_vec, &combined.edges);
             full_tops.push((current.clone(), score, combined.edges));
         }
@@ -2155,15 +2204,25 @@ impl<B: Backend> Engine<B> {
                 })
             });
         };
+        // The single kanji to add: those that no full-span candidate of the lattice spells. They score below all of
+        // these, so there is no room for them when there are `k` already (but for the one the span is spelled as).
+        let mut kanji = if k > 0 && candidates.len() >= k && current_kanji.is_none() {
+            Vec::new()
+        } else {
+            self.single_kanji(c, start, end, &candidates)
+        };
+        let kanji_score = candidates.iter().map(|cand| cand.score).reduce(f32::min).unwrap_or(0.0) - SINGLE_KANJI_MARGIN;
+        let kanji_shape = candidates.first().ok_or_else(|| invalid("nothing spells that span"))?.path.clone();
         // For symbol/bracket spans, apply curated symbol order before `k` truncation so top brackets/widths are kept.
         if !symbol_order.is_empty() {
             sort_tier1(&mut candidates);
         }
         // Truncate by CRF score first when `k > 0` (preserving `current`, `anchor_top`, and English-number digits) so
         // live conversion softmax shares and Ghost Ruby always see the top-scoring candidates before lexicographical
-        // display ordering.
-        if k > 0 && candidates.len() > k {
-            let mut kept = candidates[..k].to_vec();
+        // display ordering. A single kanji the span is spelled as keeps its place among the `k`.
+        let room = if current_kanji.is_some() { k.saturating_sub(1) } else { k };
+        if k > 0 && candidates.len() > room {
+            let mut kept = candidates[..room].to_vec();
             let mut pinned: FxHashSet<String> = FxHashSet::default();
             pinned.insert(current.clone());
             if !kept.iter().any(|cand| cand.text == current) {
@@ -2202,9 +2261,27 @@ impl<B: Backend> Engine<B> {
         sort_tier1(&mut candidates);
         let mut offered_items: Vec<OfferedItem> = candidates
             .iter()
-            .map(|cand| OfferedItem { prefix: cand.path.clone(), tail: Vec::new() })
+            .map(|cand| OfferedItem::Edges { prefix: cand.path.clone(), tail: Vec::new() })
             .collect();
-        let mut seen: FxHashSet<String> = candidates.iter().map(|cand| cand.text.clone()).collect();
+        // Those the user typed before go right after the front (top-1, user words, learned history), never first, the
+        // others after the words.
+        let front = candidates.iter().take_while(|cand| tier1_bucket(cand) == 0).count().max(1).min(candidates.len());
+        if k > 0 {
+            let room = k - candidates.len();
+            if let Some(at) = kanji.iter().position(|&(kanji, _)| Some(kanji) == current_kanji).filter(|&at| at >= room) {
+                kanji.swap(at, room - 1);
+            }
+            kanji.truncate(room);
+        }
+        for (i, (kanji, typed)) in kanji.into_iter().enumerate() {
+            let at = if typed { front + i } else { candidates.len() };
+            let text = kanji.to_string();
+            candidates.insert(at, Candidate { text, score: kanji_score, path: vec![], english: false, user: false, partial: false });
+            offered_items.insert(at, OfferedItem::Kanji(kanji));
+        }
+        // (a prefix spelled as a single kanji stays: 鷹 | の for たかの is not 鷹 for the whole)
+        let mut seen: FxHashSet<String> = candidates.iter().filter(|cand| !cand.path.is_empty())
+            .map(|cand| cand.text.clone()).collect();
 
         // Tier 2: Apple IME-style prefix candidates (`partial == true`), ordered longest reading span first
         // (L-1 -> L-2 -> ... -> 1), and within the same reading length user words & learned history first followed by
@@ -2233,11 +2310,40 @@ impl<B: Backend> Engine<B> {
             let english = c.words.get(edge as usize) == Some(&true);
             let user = c.user.get(edge as usize) == Some(&true);
             candidates.push(Candidate { text, score, path: vec![edge], english, user, partial: true });
-            offered_items.push(OfferedItem { prefix: vec![edge], tail });
+            offered_items.push(OfferedItem::Edges { prefix: vec![edge], tail });
         }
 
-        conversion.offered = Some(OfferedSpan { first, last, single_unit: first == last, items: offered_items });
+        conversion.offered = Some(OfferedSpan { first, last, single_unit: first == last, items: offered_items, kanji_shape });
         Ok(candidates)
+    }
+
+    /// The single kanji with the reading of lattice positions `start..end` (`single_kanji`) that none of `candidates`
+    /// spells, and whether the user typed each with that reading before (the input history). Those come first, the
+    /// latest first; the others are in the table's order.
+    fn single_kanji(&self, conversion: &Conversion, start: usize, end: usize, candidates: &[Candidate])
+                    -> Vec<(char, bool)> {
+        let Some(reading) = conversion.whole_reading(start, end) else { return Vec::new() };
+        let mut kanji: Vec<(char, bool)> = single_kanji::kanji(&reading).map(|c| (c, false)).collect();
+        if kanji.is_empty() {
+            return kanji;
+        }
+        let only = |text: &str| {
+            let mut chars = text.chars();
+            chars.next().filter(|_| chars.next().is_none())
+        };
+        let spelled: FxHashSet<char> = candidates.iter().filter_map(|cand| only(&cand.text)).collect();
+        kanji.retain(|(c, _)| !spelled.contains(c));
+        if self.backend.reads_history() && self.config.input_history {
+            let mut typed = 0;
+            for surface in self.input_history.surfaces(&reading) {
+                if let Some(at) = kanji.iter().position(|&(c, _)| only(surface) == Some(c)) {
+                    kanji[typed..=at].rotate_right(1);
+                    kanji[typed].1 = true;
+                    typed += 1;
+                }
+            }
+        }
+        kanji
     }
 
     /// Moves the end of segment `index` by `delta` lattice positions, then converts what follows it again (the search
@@ -2256,7 +2362,9 @@ impl<B: Backend> Engine<B> {
             _ => c.left_row(*c.segments[index - 1].edges.last().unwrap()),
         };
         let (starts, ends) = (&c.starts, &c.ends);
-        let breaks_at_end = |e: usize| !((starts[e] as usize) < end && (ends[e] as usize) > end);
+        let breaks_at_end = |e: usize| {
+            !((starts[e] as usize) < end && (ends[e] as usize) > end) && !c.is_kanji_edge(e)
+        };
         let span = Span { range: segment.start..c.length, first: &first, last: self.backend.eos(), allowed: &breaks_at_end, words: c.words() };
         let paths = kbest_span(&c.phi, &c.left, &c.right, c.rank, &c.starts, &c.ends, &span, self.config.beam);
         let tops = top_outputs_with_paths(&paths, &c.surfaces, c.k);
@@ -3392,6 +3500,220 @@ mod tests {
         let hodo_kanji = tail_offered.iter().position(|c| !c.partial && c.text == "程").unwrap();
         conversion.choose(1, hodo_kanji).unwrap();
         assert_eq!(texts(&conversion), [(0, 2, "なる".into()), (2, 4, "程".into())]);
+    }
+
+    /// Entries with few of the kanji of `single_kanji`'s table for their readings: 防 and 某 of ぼう, 鷹 only of たか.
+    const FEW_KANJI: &[(&str, &[(&str, i32)])] = &[
+        ("ぼう", &[("防", 1000), ("帽子", 1500), ("某", 2000)]),
+        ("ぼ", &[("簿", 1000)]),
+        ("う", &[("鵜", 1000)]),
+        ("たか", &[("鷹", 1000)]),
+        ("たかの", &[("高野", 1000)]),
+        ("かんじ", &[("漢字", 1000)]),
+    ];
+
+    #[test]
+    fn single_kanji_the_lattice_lacks_follow_its_candidates() {
+        let mut engine = engine_over(FEW_KANJI, EngineConfig::default()).unwrap();
+        let mut conversion = engine.open("", "ぼう", 5).unwrap();
+        let whole: Vec<Candidate> = conversion.candidates().to_vec();
+        let edges = conversion.surfaces.len();
+        conversion.split(0).unwrap();
+        let offered = engine.segment_candidates(&mut conversion, 0, 0).unwrap();
+        let all: Vec<String> = offered.iter().map(|c| c.text.clone()).collect();
+        let at = |text: &str| all.iter().position(|t| t == text).unwrap_or_else(|| panic!("no {text} in {all:?}"));
+        // The lattice's as ever, then the kanji in the table's order without those two again, then the prefixes.
+        let words = offered.iter().take_while(|c| !c.path.is_empty()).count();
+        assert_eq!(all[..3], ["防", "帽子", "某"]);
+        assert!(words > 3 && at("ぼう") < words && at("ボウ") < words);
+        let table: Vec<String> = single_kanji::kanji("ぼう").filter(|c| !"防某".contains(*c)).map(String::from).collect();
+        let end = words + table.len();
+        assert_eq!(all[words..end], table);
+        assert!(table.contains(&"望".to_string()));
+        assert_eq!(all[end..], ["簿"]);
+        assert!(offered[end].partial && offered[..end].iter().all(|c| !c.partial));
+        // Far below the rest, and nothing of the conversion has changed.
+        let lowest = offered[..words].iter().map(|c| c.score).reduce(f32::min).unwrap();
+        assert!(offered[words..end].iter().all(|c| c.score == lowest - SINGLE_KANJI_MARGIN && c.path.is_empty()));
+        assert_eq!(conversion.surfaces.len(), edges, "offered only: no edges");
+        assert_eq!(conversion.candidates(), whole);
+
+        // Chosen: the list stays as it was, whichever is chosen after it, and the history learns nothing of it.
+        for text in ["望", "棒", "望", "某", "望"] {
+            conversion.choose(0, at(text)).unwrap();
+            assert_eq!(texts(&conversion), [(0, 2, text.into())]);
+            let again = engine.segment_candidates(&mut conversion, 0, 0).unwrap();
+            assert_eq!(again.iter().map(|c| &c.text).collect::<Vec<_>>(), all.iter().collect::<Vec<_>>(), "after {text}");
+        }
+        assert_eq!(conversion.surfaces.len(), edges + 2, "one edge for 望 and one for 棒");
+        assert_eq!(conversion.committed(None).unwrap(), []);
+        assert_eq!(conversion.candidates(), whole);
+        // A prefix and back: ぼ | う, then the whole again.
+        engine.segment_candidates(&mut conversion, 0, 0).unwrap();
+        conversion.choose_span(0, 0, at("簿")).unwrap();
+        assert_eq!(conversion.segments().len(), 2);
+        conversion.choose_span(0, 1, at("望")).unwrap();
+        assert_eq!(texts(&conversion), [(0, 2, "望".into())]);
+    }
+
+    #[test]
+    fn k_bounds_the_single_kanji_too() {
+        let mut engine = engine_over(FEW_KANJI, EngineConfig::default()).unwrap();
+        let mut conversion = engine.open("", "ぼう", 5).unwrap();
+        conversion.split(0).unwrap();
+        let mut offered = |conversion: &mut Conversion, k: usize| engine.segment_candidates(conversion, 0, k).unwrap();
+        let all = offered(&mut conversion, 0);
+        let words = all.iter().take_while(|c| !c.path.is_empty()).count();
+        // As many as there is room for after the others, and none in place of one of them.
+        for k in 1..=all.len() {
+            let some = offered(&mut conversion, k);
+            assert_eq!(some.len(), k);
+            assert_eq!(some.iter().filter(|c| c.path.is_empty()).count(), k.saturating_sub(words).min(all.len() - words - 1), "{k}");
+        }
+        assert_eq!(offered(&mut conversion, words + 3), all[..words + 3]);
+        // The current spelling is among them, once, however few they are.
+        offered(&mut conversion, 0);
+        conversion.choose(0, all.iter().position(|c| c.text == "望").unwrap()).unwrap();
+        for k in 1..=all.len() {
+            let some = offered(&mut conversion, k);
+            assert_eq!(some.len(), k);
+            assert_eq!(some.iter().filter(|c| c.text == "望").count(), 1, "{k}");
+            assert!(k == 1 || some[0].text == "防", "{k}");
+        }
+        assert_eq!(offered(&mut conversion, all.len()), all);
+    }
+
+    #[test]
+    fn single_kanji_stay_out_of_what_is_converted_again() {
+        let mut engine = engine_over(FEW_KANJI, EngineConfig::default()).unwrap();
+        let open = |engine: &mut Engine<Fake>| {
+            let mut conversion = engine.open("", "かんじぼうかんじ", 5).unwrap();
+            conversion.split(0).unwrap();
+            assert_eq!(texts(&conversion).iter().map(|t| t.2.as_str()).collect::<Vec<_>>(), ["漢字", "防", "漢字"]);
+            conversion
+        };
+        let list = |engine: &mut Engine<Fake>, c: &mut Conversion, first: usize, last: usize| -> Vec<String> {
+            engine.span_candidates(c, first, last, 0).unwrap().into_iter().map(|c| c.text).collect()
+        };
+        let (mut plain, mut conversion) = (open(&mut engine), open(&mut engine));
+        let at = list(&mut engine, &mut conversion, 1, 1).iter().position(|t| t == "望").unwrap();
+        conversion.choose(1, at).unwrap();
+        assert_eq!(conversion.text(&conversion.segments()[1].edges), "望");
+        // The neighbours' candidates are the same, and the span over it has only its current spelling more.
+        assert_eq!(list(&mut engine, &mut conversion, 0, 0), list(&mut engine, &mut plain, 0, 0));
+        assert_eq!(list(&mut engine, &mut conversion, 2, 2), list(&mut engine, &mut plain, 2, 2));
+        let mut over = list(&mut engine, &mut conversion, 1, 2);
+        let current = over.iter().position(|t| t == "望漢字").unwrap();
+        over.remove(current);
+        assert_eq!(over, list(&mut engine, &mut plain, 1, 2));
+        // Resizing around it converts as if it had never been chosen.
+        for (index, delta) in [(0, 1), (0, -1)] {
+            assert!(engine.resize(&mut conversion, index, delta).unwrap());
+            assert!(engine.resize(&mut plain, index, delta).unwrap());
+            assert_eq!(texts(&conversion), texts(&plain));
+        }
+    }
+
+    #[test]
+    fn a_single_kanji_chosen_is_the_same_whatever_was_chosen_before() {
+        let mut engine = engine_over(FEW_KANJI, EngineConfig::default()).unwrap();
+        let choose = |engine: &mut Engine<Fake>, spellings: &[&str]| {
+            let mut conversion = engine.open("", "かんじぼうかんじ", 5).unwrap();
+            conversion.split(0).unwrap();
+            for spelling in spellings {
+                let offered = engine.segment_candidates(&mut conversion, 1, 0).unwrap();
+                conversion.choose(1, offered.iter().position(|c| c.text == *spelling).unwrap()).unwrap();
+            }
+            let &[edge] = &conversion.segments()[1].edges[..] else { panic!("one edge") };
+            (conversion.phi[edge as usize], conversion.left_row(edge), conversion.right_row(edge))
+        };
+        let direct = choose(&mut engine, &["望"]);
+        assert_eq!(choose(&mut engine, &["某", "望"]), direct);
+        assert_eq!(choose(&mut engine, &["ボウ", "棒", "望"]), direct);
+        assert_eq!(choose(&mut engine, &["望", "某", "望"]), direct);
+        assert_ne!(choose(&mut engine, &["某"]).0, choose(&mut engine, &["防"]).0, "(those do differ)");
+    }
+
+    #[test]
+    fn a_prefix_spelled_as_a_single_kanji_stays() {
+        assert!(single_kanji::kanji("たかの").any(|c| c == '鷹'));
+        let mut engine = engine_over(FEW_KANJI, EngineConfig::default()).unwrap();
+        let mut conversion = engine.open("", "たかの", 5).unwrap();
+        conversion.split(0).unwrap();
+        assert_eq!(texts(&conversion), [(0, 3, "高野".into())]);
+        let offered = engine.segment_candidates(&mut conversion, 0, 0).unwrap();
+        let hawks: Vec<usize> = (0..offered.len()).filter(|&i| offered[i].text == "鷹").collect();
+        assert_eq!(hawks.iter().map(|&i| offered[i].partial).collect::<Vec<_>>(), [false, true]);
+        conversion.choose(0, hawks[0]).unwrap();
+        assert_eq!(texts(&conversion), [(0, 3, "鷹".into())]);
+        engine.segment_candidates(&mut conversion, 0, 0).unwrap();
+        conversion.choose(0, hawks[1]).unwrap();
+        assert_eq!(texts(&conversion)[0], (0, 2, "鷹".into()));
+        assert_eq!(conversion.segments().len(), 2, "たか | の");
+    }
+
+    /// `Fake`, reading the input history (and scoring as if there were none).
+    struct FakeReader(Fake);
+
+    impl Backend for FakeReader {
+        fn rank(&self) -> usize {
+            self.0.rank()
+        }
+        fn bos(&self) -> &[f32] {
+            self.0.bos()
+        }
+        fn eos(&self) -> &[f32] {
+            self.0.eos()
+        }
+        fn pruner(&mut self, inputs: &Inputs, phi: &mut [f32], left: &mut [f32], right: &mut [f32])
+            -> std::result::Result<(), String> {
+            self.0.pruner(inputs, phi, left, right)
+        }
+        fn reads_history(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn single_kanji_typed_before_go_before_the_words() {
+        let lexicon = Lexicon::new(Dictionary::from_bytes(for_tests(FEW_KANJI)).unwrap());
+        let mut engine = Engine::new(lexicon, Vocab::from_chars(&["防".to_string()]), FakeReader(Fake), EngineConfig::default()).unwrap();
+        let offered = |engine: &mut Engine<FakeReader>| -> Vec<String> {
+            let mut conversion = engine.open("", "ぼう", 5).unwrap();
+            conversion.split(0).unwrap();
+            engine.segment_candidates(&mut conversion, 0, 0).unwrap().into_iter().map(|c| c.text).collect()
+        };
+        let before = offered(&mut engine);
+        assert_eq!(before[..3], ["防", "帽子", "某"]);
+        assert!(engine.record_input(&[("ぼう", "望")]));
+        assert!(engine.record_input(&[("ぼう", "棒"), ("かんじ", "漢字")]));
+        assert!(engine.record_input(&[("ぼう", "某")]));
+        let after = offered(&mut engine);
+        assert_eq!(after[..5], ["防", "棒", "望", "帽子", "某"], "the latest first, after the top");
+        assert!(engine.record_input(&[("ぼう", "望")]));
+        let again = offered(&mut engine);
+        assert_eq!(again[..5], ["防", "望", "棒", "帽子", "某"], "the latest, not the last added");
+        // Only their places have changed.
+        let sorted = |mut list: Vec<String>| {
+            list.sort();
+            list
+        };
+        assert_eq!(sorted(after), sorted(before.clone()));
+        // With a limit too, whichever of them the segment is spelled as.
+        let mut conversion = engine.open("", "ぼう", 5).unwrap();
+        conversion.split(0).unwrap();
+        let all = engine.segment_candidates(&mut conversion, 0, 0).unwrap();
+        let words = all.iter().filter(|c| !c.path.is_empty() && !c.partial).count();
+        conversion.choose(0, all.iter().position(|c| c.text == "棒").unwrap()).unwrap();
+        let mut limited = |k: usize| -> Vec<String> {
+            engine.segment_candidates(&mut conversion, 0, k).unwrap().into_iter().map(|c| c.text).collect()
+        };
+        assert_eq!(limited(1), ["棒"]);
+        assert_eq!(limited(3)[..2], ["防", "棒"]);
+        assert_eq!(limited(words + 1)[..3], ["防", "棒", "帽子"]);
+        assert_eq!(limited(words + 2)[..4], ["防", "望", "棒", "帽子"]);
+        engine.set_input_history_enabled(false);
+        assert_eq!(offered(&mut engine), before, "the history is off");
     }
 
     #[test]

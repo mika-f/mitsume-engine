@@ -221,14 +221,17 @@ int32_t mitsume_conversion_candidate_segments(MitsumeConversion *conversion, uin
 int32_t mitsume_conversion_take(MitsumeConversion *conversion, uint32_t first, uint32_t last, uint32_t candidate,
                                 MitsumeSegmentList *out);
 
-/* Up to k candidates for segment `segment` (k == 0: all lattice candidates), with the segments around it as they are,
- * best first; its current spelling is always among them. */
+/* Up to k candidates for segment `segment` (k == 0: all of them), with the segments around it as they are, best first;
+ * its current spelling is always among them. The single kanji read so that the lattice lacks (ぼう: 望) are scored below
+ * every other candidate for the whole segment, and come after those and before the partial ones; those typed before with
+ * that reading (the input history), right after the candidates at the front. */
 int32_t mitsume_conversion_segment_candidates(MitsumeEngine *engine, MitsumeConversion *conversion, uint32_t segment,
                                               uint32_t k, MitsumeCandidateList *out);
 
-/* Up to k candidates for segments first..last inclusive (k == 0: all lattice candidates), with the segments around
- * them as they are, best first; covers every reachable lattice edge inside the span (full-span words and all split
- * patterns such as 3+1 or 2+2) as well as top multi-edge combinations. */
+/* Up to k candidates for segments first..last inclusive (k == 0: all of them), with the segments around them as they
+ * are, best first; covers every reachable lattice edge inside the span (full-span words and all split patterns such as
+ * 3+1 or 2+2) as well as top multi-edge combinations, and the single kanji read so that the lattice lacks, as
+ * mitsume_conversion_segment_candidates gives them. */
 int32_t mitsume_conversion_span_candidates(MitsumeEngine *engine, MitsumeConversion *conversion, uint32_t first,
                                            uint32_t last, uint32_t k, MitsumeCandidateList *out);
 
@@ -472,7 +475,8 @@ int32_t mitsume_history_commit(MitsumeEngine *engine, const char *reading, const
 
 /* Commits the conversion as it stands: the segments being edited (after mitsume_conversion_split; candidate 0's
  * before it), or with candidate 0 or more, that whole candidate. A segment counts as chosen unless the first candidate
- * spells its span the same way; segments with English words or keys as typed are not learned. */
+ * spells its span the same way; segments with English words, keys as typed, or what the candidates add to the lattice
+ * (the digits of numbers read in English, symbols, single kanji) are not learned. */
 int32_t mitsume_conversion_commit(MitsumeEngine *engine, const MitsumeConversion *conversion, int32_t candidate,
                                   int64_t now);
 

@@ -1,6 +1,6 @@
 [package]
 name = "mitsume-tools"
-description = "Dictionary and English lexicon builders for mitsume-engine"
+description = "Dictionary, English lexicon and single-kanji table builders for mitsume-engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

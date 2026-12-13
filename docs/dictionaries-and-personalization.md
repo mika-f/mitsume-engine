@@ -152,3 +152,28 @@ cargo run --release -p mitsume-tools --bin mitsume-english -- \
 ```
 
 Pass `--probe github pythonno` to inspect individual English word entries and typed-key scores.
+
+---
+
+## 6. Single Kanji
+
+Neither Mozc's word dictionary nor SudachiDict lists every kanji by itself: under `ぼう` they have `防`, `棒` and `某`, but not `望`. The engine carries Mozc's single-kanji table (`crates/mitsume-core/data/single_kanji.tsv`, reading -> kanji), with each reading's kanji put in order of how much the dictionary's words use them, and offers the kanji the lattice lacks when the candidates of a segment or span are asked for (`segment_candidates` / `span_candidates`, `mitsume_conversion_segment_candidates` / `mitsume_conversion_span_candidates`).
+
+- They come after the full-span candidates and before the partial prefixes, in the table's order, scored 10 below the lowest full-span candidate: they never change which candidate is best, and take no visible share of the probabilities. With a limit (`k > 0`), they only fill the room the full-span candidates leave, except the one the segment is spelled as, which is always there; the partial prefixes get what is left after them.
+- A partial prefix spelled the same stays a candidate of its own: for `たかの`, 鷹 for the whole reading and 鷹 + の.
+- They are not part of the lattice. The Pruner does not see them, `lexicon.dict` does not hold them, and whole-sentence candidates never use them.
+- A kanji the user typed before with the same reading (the neural input history) goes right after the candidates at the front.
+- When a chosen kanji is committed, the neural input history records it; the confirmed commit history does not learn it.
+
+### Build `single_kanji.tsv` (`mitsume-single-kanji`)
+
+The table is compiled into the engine, so it is made only when Mozc's table or the dictionary changes:
+
+```bash
+cargo run --release -p mitsume-tools --bin mitsume-single-kanji -- \
+  --table /path/to/mozc/src/data/single_kanji/single_kanji.tsv \
+  --dictionary ./lexicon.dict \
+  --out crates/mitsume-core/data/single_kanji.tsv
+```
+
+It splits every Mozc word of the dictionary into its characters' readings (願望 がんぼう = 願 がん + 望 ぼう) and puts the kanji the words use most with a reading first, cheaper words counting more. Uses before hiragana only count after all the others: in 申す, もう is what is left of a word without its ending, and seldom what one types for 申. The kanji no word uses with a reading keep Mozc's order, at the end; no row and no kanji is added or left out. Pass `--probe ぼう しょう` to print rows before and after. Mozc's commit is in `single_kanji.LICENSE`.

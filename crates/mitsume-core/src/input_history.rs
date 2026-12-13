@@ -226,6 +226,11 @@ fn is_kanji(c: char) -> bool {
     ('一'..='鿿').contains(&c) || ('㐀'..='䶿').contains(&c) || c == '々'
 }
 
+/// Kanji outside `is_kanji`'s ranges, which are the training data's: 﨑, 𠮟.
+fn is_other_kanji(c: char) -> bool {
+    ('\u{F900}'..='\u{FAFF}').contains(&c) || ('\u{20000}'..='\u{3FFFF}').contains(&c)
+}
+
 fn is_katakana(c: char) -> bool {
     ('゠'..='ヿ').contains(&c)
 }
@@ -369,7 +374,10 @@ pub fn words(segments: &[Written]) -> Vec<(usize, usize, String, u8)> {
             let run = &segments[i..i + k];
             let Some(pos) = run.iter().map(|w| w.pos).find(|&p| p != POS_NONE) else { continue };
             let surface: String = run.iter().map(|w| w.surface.as_str()).collect();
-            if !surface.chars().any(|c| is_kanji(c) || is_katakana(c)) && surface.chars().count() < 2 {
+            // (export_hist.py does not take `is_other_kanji` for a kanji. Here the user may have chosen one by itself,
+            // among the `single_kanji`.)
+            let one = |c| is_kanji(c) || is_other_kanji(c) || is_katakana(c);
+            if !surface.chars().any(one) && surface.chars().count() < 2 {
                 continue;
             }
             out.push((r1, r2, surface, pos));
@@ -526,6 +534,15 @@ impl InputHistory {
             reading, surface: surface.to_string(), count: e.count as i64, age: self.sentence as i64 - 1 - e.last as i64,
             pos: e.pos as i64, left: e.left.clone(), right: e.right.clone(),
         }).collect()
+    }
+
+    /// What `reading` (hiragana) was typed as, the latest first.
+    pub fn surfaces(&self, reading: &str) -> Vec<&str> {
+        let mut found: Vec<(&str, &Entry)> = self.by_reading.get(reading).into_iter().flatten()
+            .map(|surface| (surface.as_str(), &self.entries[&(reading.to_string(), surface.clone())]))
+            .collect();
+        found.sort_unstable_by_key(|(_, entry)| std::cmp::Reverse((entry.last, entry.seq)));
+        found.into_iter().map(|(surface, _)| surface).collect()
     }
 
     /// Every item as `recall` gives them (age from now), the oldest added first: for listing and checks.
@@ -797,6 +814,18 @@ mod tests {
         h.record(&segments(&[("。", "。")]));
         assert_eq!((h.sentences(), h.len()), (2, 1));
         assert_eq!(h.items()[0].age, 1);
+    }
+
+    #[test]
+    fn the_surfaces_of_a_reading_are_the_latest_first() {
+        let mut h = InputHistory::new();
+        // (a kanji by itself is a word, whichever block of Unicode has it; a kana or a sign is not)
+        for (r, s) in [("さき", "崎"), ("さき", "﨑"), ("しつ", "𠮟"), ("さき", "先"), ("さき", "﨑"), ("き", "き"), ("。", "。")] {
+            h.record(&segments(&[(r, s)]));
+        }
+        assert_eq!(h.surfaces("さき"), ["﨑", "先", "崎"]);
+        assert_eq!(h.surfaces("しつ"), ["𠮟"]);
+        assert!(h.surfaces("き").is_empty() && h.surfaces("。").is_empty() && h.surfaces("さ").is_empty());
     }
 
     #[test]

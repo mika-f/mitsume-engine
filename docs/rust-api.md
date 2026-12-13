@@ -110,7 +110,7 @@ let (candidates, mut conv) = rt.convert("", "わたしのなまえはなかの�
 let segs = conv.split(0).map_err(|e| e.to_string())?;
 println!("Segments: {:?}", segs.iter().map(|s| &s.text).collect::<Vec<_>>());
 
-// 2. Get alternative candidates for segment 2 (k = 0 returns all lattice candidates)
+// 2. Get alternative candidates for segment 2 (k = 0 returns all of them)
 let alt = rt.engine.segment_candidates(&mut conv, 2, 10).map_err(|e| e.to_string())?;
 if alt.len() > 1 {
     conv.choose(2, 1).map_err(|e| e.to_string())?;
@@ -128,6 +128,8 @@ if resized {
     println!("After resize: {:?}", conv.segments());
 }
 ```
+
+`segment_candidates` and `span_candidates` also offer the single kanji read as the whole span that the lattice lacks (`ぼう`: 望), after the other full-span candidates and before the partial ones; see [Single Kanji](dictionaries-and-personalization.md#6-single-kanji). Such a candidate always has an empty `path`: choosing it gives the segment an edge, not the candidate.
 
 ## 6. Dictionaries, Writer Style, and Commit History
 

@@ -1202,6 +1202,29 @@ mod tests {
         assert!((rc_b[1] - rc1[0]).abs() < 1e-2, "cpu rev_ctx[1] mismatch: {} vs {}", rc_b[1], rc1[0]);
     }
 
+    /// Without a usable GPU, `Auto` runs the same CPU kernels as `Cpu`. (Not on ARM64 other than Apple's, where the
+    /// direct matmuls have no NEON kernels and `Auto` keeps ggml's.)
+    #[test]
+    #[cfg(any(target_arch = "x86_64", target_vendor = "apple"))]
+    fn auto_without_gpu_uses_the_cpu_kernels() {
+        let Some(dir) = test_model_dir("mitsume-v1-nano") else {
+            return;
+        };
+        let cfg: ModelConfig = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+        let st = SafetensorsFile::open(&dir.join("model.safetensors")).unwrap();
+        let sc = cfg.lm.as_ref().unwrap().shared.as_ref().unwrap();
+        for quant in [QuantMode::F16, QuantMode::Q8_0] {
+            let backend = |device| {
+                GgmlCharLM::from_bundle(sc, "lm.shared.", &st, sc.vocab_size, quant, device, 0).unwrap().backend_name()
+            };
+            let auto = backend(DeviceMode::Auto);
+            if ["ggml-metal", "ggml-cuda", "ggml-vulkan"].contains(&auto.as_str()) {
+                return;
+            }
+            assert_eq!(auto, backend(DeviceMode::Cpu), "{quant:?}");
+        }
+    }
+
     #[test]
     fn mlx_quantized_model_matches_fp16() {
         let (Some(dir_fp16), Some(dir_mlx)) = (

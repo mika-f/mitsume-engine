@@ -358,8 +358,11 @@ MgCharLM * mg_charlm_create(const MgCharLMConfig * cfg, const MgTensorView * ten
 
     auto * lm = new MgCharLM();
     lm->cfg = *cfg;
+    // Auto without a usable GPU is CPU, direct kernels included.
+    lm->runner.init_gpu(cfg->device_mode);
+    const bool has_gpu = lm->runner.backend != nullptr;
     const bool want_direct_cpu =
-        (cfg->device_mode == MG_DEVICE_CPU) &&
+        (cfg->device_mode == MG_DEVICE_CPU || (cfg->device_mode == MG_DEVICE_AUTO && !has_gpu)) &&
         (
 #ifdef MITSUME_HAVE_SME2_KAI
             has_arm_sme2() ||
@@ -368,7 +371,9 @@ MgCharLM * mg_charlm_create(const MgCharLMConfig * cfg, const MgTensorView * ten
             (mitsume_cpu::cpu_features().avx2_fma &&
              (cfg->quant_mode == MG_QUANT_Q8_0 || cfg->quant_mode == MG_QUANT_F16))
 #elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__APPLE__)
-            (cfg->quant_mode == MG_QUANT_Q8_0 || cfg->quant_mode == MG_QUANT_F16)
+            // Only when CPU is asked for: the direct matmuls have no NEON kernels yet, so Auto keeps ggml's.
+            (cfg->device_mode == MG_DEVICE_CPU &&
+             (cfg->quant_mode == MG_QUANT_Q8_0 || cfg->quant_mode == MG_QUANT_F16))
 #else
             false
 #endif
@@ -385,7 +390,7 @@ MgCharLM * mg_charlm_create(const MgCharLMConfig * cfg, const MgTensorView * ten
         lm->direct_sme2 = std::move(d);
         return lm;
     }
-    lm->runner.init(cfg->device_mode, cfg->n_threads, (size_t)cfg->layers * 96 + 128);
+    lm->runner.init(has_gpu ? cfg->device_mode : MG_DEVICE_CPU, cfg->n_threads, (size_t)cfg->layers * 96 + 128);
     lm->kv_type = lm->runner.is_cpu ? GGML_TYPE_F32 : GGML_TYPE_F16;
     lm->kv_elem_bytes = lm->runner.is_cpu ? sizeof(float) : sizeof(ggml_fp16_t);
     lm->pin_attn_cpu = lm->runner.is_cpu && lm->runner.use_blas;

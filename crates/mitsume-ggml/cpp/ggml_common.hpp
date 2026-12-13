@@ -127,7 +127,9 @@ struct BackendRunner {
     bool is_metal = false;
     bool use_blas = false;
 
-    void init(int device_mode, int n_threads, size_t max_graph_nodes = 4096, bool allow_blas = true) {
+    /// Opens the GPU backend compiled in, if any. `backend` stays null when there is no usable GPU or `device_mode`
+    /// forces CPU.
+    void init_gpu(int device_mode) {
         static bool log_init = false;
         if (!log_init) {
             if (!std::getenv("MITSUME_GGML_LOG")) {
@@ -158,6 +160,10 @@ struct BackendRunner {
             }
 #endif
         }
+    }
+
+    void init(int device_mode, int n_threads, size_t max_graph_nodes = 4096, bool allow_blas = true) {
+        init_gpu(device_mode);
         if (!backend) {
             const int nt = default_threads(n_threads);
             backend = ggml_backend_cpu_init();

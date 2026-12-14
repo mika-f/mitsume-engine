@@ -8,16 +8,27 @@ Add `mitsume-ggml` (and optionally `mitsume-core` for personalization types) to 
 
 ```toml
 [dependencies]
-mitsume-ggml = { path = "path/to/mitsume-engine/crates/mitsume-ggml" }
-mitsume-core = { path = "path/to/mitsume-engine/crates/mitsume-core" }
+mitsume-ggml = { git = "https://github.com/sizumita/mitsume-engine" }
+mitsume-core = { git = "https://github.com/sizumita/mitsume-engine" }
+```
+
+Cargo fetches the `third_party/ggml` submodule automatically. Building still needs CMake and a C++17 compiler (see [Getting Started](getting-started.md#1-prerequisites)).
+
+The API may still change between commits, so pin one with `rev`. Give both crates the same `rev`; otherwise Cargo builds two copies of `mitsume-core` whose types do not match:
+
+```toml
+mitsume-ggml = { git = "https://github.com/sizumita/mitsume-engine", rev = "<commit>" }
+mitsume-core = { git = "https://github.com/sizumita/mitsume-engine", rev = "<commit>" }
 ```
 
 To enable CUDA or Vulkan on Linux/Windows, pass crate features:
 
 ```toml
-mitsume-ggml = { path = "path/to/mitsume-engine/crates/mitsume-ggml", features = ["cuda"] }
+mitsume-ggml = { git = "https://github.com/sizumita/mitsume-engine", features = ["cuda"] }
 # or features = ["vulkan"]
 ```
+
+To work against a local checkout instead, replace `git` with `path = "path/to/mitsume-engine/crates/mitsume-ggml"` (and `crates/mitsume-core`).
 
 ## 2. Opening a Model and Running Conversion
 

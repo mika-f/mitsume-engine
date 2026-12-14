@@ -19,7 +19,7 @@ Welcome to the **`mitsume-engine`** documentation. This guide covers building th
 1. **[Getting Started](getting-started.md)** — Prerequisites, cloning with submodules, downloading models from Hugging Face, bundle file layout, backend selection (CPU / Metal / CUDA / Vulkan), and quick smoke test.
 2. **[Rust API Guide](rust-api.md)** — Opening models with `GgmlRuntime`, one-shot and `O(1)` live-typing conversion, context KV prefill, interactive segment editing, personalization, and timing diagnostics.
 3. **[C FFI & Apple Integration](c-ffi-and-apple.md)** — Embedding via the batteries-included `mitsume-ggml` C API or building a platform-native runtime (such as Apple MLX in Swift) over `mitsume-ffi` and `MitsumeEngineFFI.xcframework`.
-4. **[Dictionaries & Personalization](dictionaries-and-personalization.md)** — User lexicon (`.tsv`), zero-copy extra dictionaries (`.mdict` / Mozc / Google / ATOK / SKK), 4-axis writer style, commit/input history, and offline system dictionary builders (`mitsume-dict`, `mitsume-english`, `mitsume-single-kanji`).
+4. **[Dictionaries & Personalization](dictionaries-and-personalization.md)** — User lexicon (`.tsv`), zero-copy extra dictionaries (`.mdict` / Mozc / Google / ATOK / SKK), 4-axis writer style, commit/input history, and offline system dictionary builders (`mitsume-dict`, `mitsume-english`, `mitsume-single-kanji`, `mitsume-signs`).
 5. **[CLI & Benchmarking](cli-and-benchmarking.md)** — Complete `mitsume-ggml-eval` flag reference, AJIMEE JSON dataset format, live-typing simulation, ablation options, and running the workspace test suite.
 
 ## Model Collection

@@ -229,6 +229,7 @@ fn edits_a_conversion_segment_by_segment() {
     let mut engine = ptr::null_mut();
     unsafe {
         assert_eq!(mitsume_engine_open(&config, &backend(&mut calls), &mut engine), MITSUME_OK, "{}", last_error());
+        assert_eq!(mitsume_engine_set_emoji(engine, 0, 0), MITSUME_OK);   // (the candidates are numbered below)
         let reading = CString::new("かんじへんかん").unwrap();
         let mut conversion = ptr::null_mut();
         let mut candidates = MitsumeCandidateList { items: ptr::null_mut(), count: 0 };
@@ -298,6 +299,57 @@ fn edits_a_conversion_segment_by_segment() {
         mitsume_engine_close(engine);
     }
     assert_eq!(calls.released, 1);
+}
+
+#[test]
+fn offers_signs_and_the_emoji_the_system_draws() {
+    let (dictionary, vocab) = files();
+    let mut calls = Calls::default();
+    let config = MitsumeEngineConfig { dictionary_path: dictionary.as_ptr(), vocab_path: vocab.as_ptr(), english_path: ptr::null(), beam: 0, self_cond: 0 };
+    let mut engine = ptr::null_mut();
+    unsafe {
+        assert_eq!(mitsume_engine_open(&config, &backend(&mut calls), &mut engine), MITSUME_OK, "{}", last_error());
+        let heart = CString::new("はーと").unwrap();
+
+        // The signs offered for はーと, by their flag.
+        let signs = || {
+            let mut conversion = ptr::null_mut();
+            let mut candidates = MitsumeCandidateList { items: ptr::null_mut(), count: 0 };
+            assert_eq!(mitsume_conversion_open(engine, ptr::null(), heart.as_ptr(), 5, &mut conversion, &mut candidates),
+                       MITSUME_OK, "{}", last_error());
+            assert!((0..candidates.count).all(|i| !(*candidates.items.add(i)).sign), "no whole candidate is one");
+            mitsume_candidate_list_free(&mut candidates);
+            let mut list = MitsumeSegmentList { items: ptr::null_mut(), count: 0 };
+            assert_eq!(mitsume_conversion_split(conversion, 0, &mut list), MITSUME_OK);
+            let last = list.count as u32 - 1;
+            mitsume_segment_list_free(&mut list);
+            assert_eq!(mitsume_conversion_span_candidates(engine, conversion, 0, last, 0, &mut candidates), MITSUME_OK);
+            let spelled = texts(&candidates);
+            let signs: Vec<(u32, String)> = (0..candidates.count).filter(|&i| (*candidates.items.add(i)).sign)
+                .map(|i| (i as u32, spelled[i].clone())).collect();
+            mitsume_candidate_list_free(&mut candidates);
+            assert_eq!(mitsume_conversion_has_signs(engine, conversion, 0, last), !signs.is_empty());
+            assert!(!mitsume_conversion_has_signs(engine, conversion, 0, last + 1));
+            assert!(!mitsume_conversion_has_signs(ptr::null(), conversion, 0, last));
+            assert!(!mitsume_conversion_has_signs(engine, ptr::null_mut(), 0, last));
+            if let Some((index, text)) = signs.first() {
+                assert_eq!(mitsume_conversion_choose_span(conversion, 0, last, *index, &mut list), MITSUME_OK);
+                assert_eq!(segments(&list), [(0, 3, text.clone())]);
+                mitsume_segment_list_free(&mut list);
+            }
+            mitsume_conversion_close(conversion);
+            signs
+        };
+        // 🥰 is of 11.0 and ❤️ of 0.6
+        let has = |signs: Vec<(u32, String)>| ["🥰", "❤️"].map(|text| signs.iter().any(|(_, sign)| sign == text));
+        assert_eq!(has(signs()), [true, true]);
+        for (major, minor, expected) in [(0, 0, [false, false]), (15, 1, [true, true]), (10, 99, [false, true]), (0, 6, [false, true])] {
+            assert_eq!(mitsume_engine_set_emoji(engine, major, minor), MITSUME_OK);
+            assert_eq!(has(signs()), expected, "{major}.{minor}");
+        }
+        assert_eq!(mitsume_engine_set_emoji(ptr::null_mut(), 15, 1), MITSUME_ERROR_INVALID_ARGUMENT);
+        mitsume_engine_close(engine);
+    }
 }
 
 #[test]

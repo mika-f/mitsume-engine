@@ -53,7 +53,7 @@ Full usage guides live in [`docs/`](docs/README.md):
 | [`crates/mitsume-core`](crates/mitsume-core) | Platform-independent conversion core: dictionary, lattice construction, CRF K-best search, self-conditioning, DAG pruning, 3-tier LM planning, prefix-window promotion, segment editing, user lexicon, extra dictionaries, style & history |
 | [`crates/mitsume-ffi`](crates/mitsume-ffi) | Stable C ABI (`crates/mitsume-ffi/include/mitsume.h`) for Swift/Objective-C/C++ hosts and Apple `MitsumeEngineFFI.xcframework` |
 | [`crates/mitsume-ggml`](crates/mitsume-ggml) | Cross-platform native neural runtime built on `ggml` + direct SIMD CPU kernels (Apple M4+ SME2 BF16 via KleidiAI, x86-64 AVX-512 VNNI / AVX-VNNI / AVX2+FMA INT8, ARM64 NEON, plus Metal / CUDA / Vulkan) and `mitsume-ggml-eval` CLI |
-| [`crates/mitsume-tools`](crates/mitsume-tools) | Offline builders: `mitsume-dict` (`lexicon.dict`), `mitsume-english` (`english.dat`) and `mitsume-single-kanji` (the single-kanji table compiled into `mitsume-core`) |
+| [`crates/mitsume-tools`](crates/mitsume-tools) | Offline builders: `mitsume-dict` (`lexicon.dict`), `mitsume-english` (`english.dat`), and `mitsume-single-kanji` and `mitsume-signs` (the tables of single kanji and of emoji and other signs compiled into `mitsume-core`) |
 
 ## Build & Test
 
@@ -123,3 +123,5 @@ Run `./target/release/mitsume-ggml-eval --help` for all runtime, ablation, and l
 Licensed under the [Apache License, Version 2.0](LICENSE).
 
 `crates/mitsume-core/data/single_kanji.tsv`, which is compiled into the engine, is from Mozc and under its BSD 3-Clause license: reproduce [its notice](crates/mitsume-core/data/single_kanji.LICENSE) with any binary you distribute.
+
+`crates/mitsume-core/data/signs.tsv` and `emoji_versions.tsv`, also compiled in, are made from the Japanese annotations of Unicode CLDR and Unicode's list of emoji, under the Unicode License v3: reproduce [their notice](crates/mitsume-core/data/signs.LICENSE) as well.

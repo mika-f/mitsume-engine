@@ -105,11 +105,15 @@ typedef struct {
 
 typedef struct {
     char *text;
-    float score;                        /* the score of the candidate's best path in the CRF: candidates are best
-                                         * first by it */
+    float score;                        /* the score of the candidate's best path in the CRF (below all of these for a
+                                         * sign or a single kanji the lattice lacks). Whole-sentence candidates are
+                                         * best first by it; a segment's have the order given at
+                                         * mitsume_conversion_segment_candidates */
     bool english;                       /* the candidate writes an English word, or keys as typed */
     bool user;                          /* the candidate writes one of the user's words (mitsume_user_lexicon_add) */
     bool partial;                       /* true for a prefix candidate shorter than the offered span */
+    bool sign;                          /* one of the emoji and other signs offered for what the span can be spelled
+                                         * as (寿司: 🍣, 矢印: →), and no word of the dictionary or the user's */
 } MitsumeCandidate;
 
 typedef struct {
@@ -222,18 +226,28 @@ int32_t mitsume_conversion_take(MitsumeConversion *conversion, uint32_t first, u
                                 MitsumeSegmentList *out);
 
 /* Up to k candidates for segment `segment` (k == 0: all of them), with the segments around it as they are, best first;
- * its current spelling is always among them. The single kanji read so that the lattice lacks (ぼう: 望) are scored below
- * every other candidate for the whole segment, and come after those and before the partial ones; those typed before with
- * that reading (the input history), right after the candidates at the front. */
+ * its current spelling is always among them. The signs whose Japanese name or keyword in Unicode CLDR the segment can
+ * be spelled as (すし: 寿司 🍣; `sign`) and the single kanji read so, where the lattice lacks them (ぼう: 望), are scored
+ * below every other candidate for the whole segment. Those typed before with that reading (the input history) come
+ * right after the candidates at the front (the first, the user's words and what the history learned, and the signs that
+ * the lattice has: どる $), then the first 20 of the other signs, then the other candidates for the whole segment, then
+ * the rest of the signs (for a symbol, all of them), then the other kanji, and then the partial ones. Where there are
+ * signs before the words, all that come there have up to a third of the k places, however many words there are; the
+ * others have the room that is left. mitsume_engine_set_emoji limits the emoji among the signs. */
 int32_t mitsume_conversion_segment_candidates(MitsumeEngine *engine, MitsumeConversion *conversion, uint32_t segment,
                                               uint32_t k, MitsumeCandidateList *out);
 
 /* Up to k candidates for segments first..last inclusive (k == 0: all of them), with the segments around them as they
  * are, best first; covers every reachable lattice edge inside the span (full-span words and all split patterns such as
- * 3+1 or 2+2) as well as top multi-edge combinations, and the single kanji read so that the lattice lacks, as
+ * 3+1 or 2+2) as well as top multi-edge combinations, and the signs and single kanji, as
  * mitsume_conversion_segment_candidates gives them. */
 int32_t mitsume_conversion_span_candidates(MitsumeEngine *engine, MitsumeConversion *conversion, uint32_t first,
                                            uint32_t last, uint32_t k, MitsumeCandidateList *out);
+
+/* Whether the candidates for segments first..last (mitsume_conversion_span_candidates) have any with `sign`, found
+ * without the others. false for NULL or where there are no such segments. */
+bool mitsume_conversion_has_signs(const MitsumeEngine *engine, MitsumeConversion *conversion, uint32_t first,
+                                  uint32_t last);
 
 /* Spells segment `segment` as candidate `candidate` of the last mitsume_conversion_segment_candidates for it. */
 int32_t mitsume_conversion_choose(MitsumeConversion *conversion, uint32_t segment, uint32_t candidate,
@@ -476,7 +490,7 @@ int32_t mitsume_history_commit(MitsumeEngine *engine, const char *reading, const
 /* Commits the conversion as it stands: the segments being edited (after mitsume_conversion_split; candidate 0's
  * before it), or with candidate 0 or more, that whole candidate. A segment counts as chosen unless the first candidate
  * spells its span the same way; segments with English words, keys as typed, or what the candidates add to the lattice
- * (the digits of numbers read in English, symbols, single kanji) are not learned. */
+ * (the digits of numbers read in English, symbols, signs, single kanji) are not learned. */
 int32_t mitsume_conversion_commit(MitsumeEngine *engine, const MitsumeConversion *conversion, int32_t candidate,
                                   int64_t now);
 
@@ -513,6 +527,10 @@ int32_t mitsume_engine_history_scoring(const MitsumeEngine *engine, MitsumeHisto
  * their scores and a margin; kanji numerals and kana are left to the model. */
 int32_t mitsume_engine_set_char_width(MitsumeEngine *engine, uint32_t width);
 
+/* The newest version of Unicode Emoji whose emoji are offered among the candidates: what the system's font draws, as
+ * (15, 1) for E15.1. (0, 0) offers no signs at all. An engine offers all it has when it opens. */
+int32_t mitsume_engine_set_emoji(MitsumeEngine *engine, uint8_t major, uint8_t minor);
+
 /* Writer style settings, for a pruner trained to read them (MitsumeBackend.reads_style;
  * any other ignores them): how numbers of quantities are written (dates, amounts, counts: MITSUME_STYLE_ARABIC or
  * _KANJI), the width of Latin letters and digits and of symbols (MITSUME_STYLE_HALF or _FULL), and native counts
@@ -526,8 +544,10 @@ bool mitsume_engine_reads_style(const MitsumeEngine *engine);
 /* Input history features, for a pruner trained to read them (MitsumeBackend.reads_history; with any
  * other, nothing below records or supplies features): each commit is a sentence whose segments and 2-3 segment runs
  * (within 12 characters of surface and 16 of reading, with a content word) are tracked with count, recency, coarse
- * POS, and 3 reading characters on each side; over 25,000 items the least recent are evicted down to 20,000. A
- * conversion supplies pruner with buckets (MitsumePrunerInput.history) of up to 24 matching recalled items. */
+ * POS, and 3 reading characters on each side; over 25,000 items the least recent are evicted down to 20,000. A sign
+ * (🍣, →) that is not a registered word is also kept by itself, for the order of the candidates: no conversion recalls
+ * it. An emoji is in no run; another sign is in those with the segments around it (右→), as any symbol. A conversion
+ * supplies pruner with buckets (MitsumePrunerInput.history) of up to 24 matching recalled items. */
 typedef struct {
     const char *reading;                /* hiragana (or katakana) */
     const char *surface;

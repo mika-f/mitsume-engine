@@ -569,6 +569,7 @@ mod tests {
             english: false,
             user: false,
             partial: false,
+            sign: false,
         }
     }
 

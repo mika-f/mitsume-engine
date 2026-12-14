@@ -13,6 +13,7 @@
 //! - `input_history`: recent commit history features fed into the Pruner
 //! - `lm_plan`: three-tier bidirectional CharLM fusion (Pruned-DAG + Exact Prefix-Trie verification)
 //! - `prefix_window`: O(1) sliding prefix-window promotion for long-sentence live typing
+//! - `signs`: emoji and other signs by Unicode CLDR's Japanese keywords, offered right after a segment's first candidates
 //! - `single_kanji`: single kanji by reading, offered after a segment's lattice candidates
 //! - `engine`: end-to-end conversion orchestration and interactive segment editing (`Conversion`)
 
@@ -35,6 +36,7 @@ pub mod prune;
 pub mod pruner_plan;
 pub mod romaji;
 pub mod self_cond;
+pub mod signs;
 pub mod single_kanji;
 pub mod style;
 pub mod user_lexicon;

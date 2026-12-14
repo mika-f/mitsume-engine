@@ -22,7 +22,10 @@
 //! surface and 16 of reading, that have a content word (the first one's part of speech is the word's), leaving out
 //! single characters that are neither kanji nor katakana. Each `(reading, surface)` keeps its count, the sentence it
 //! was last typed in, its part of speech (from the first time), and the 3 reading characters on each side of its last
-//! use. Over 1.25 × capacity (20,000), the least recent items are evicted down to capacity. A conversion recalls items
+//! use. An emoji or another sign (`signs`) chosen for a word (すし: 🍣, やじるし: →) is kept by itself without a part of
+//! speech, for the order of the candidates (`InputHistory::surfaces`), unless it is a registered word, and is never
+//! recalled: training had none. Registered or no longer so, it gets or loses the part of speech when it is typed next.
+//! Over 1.25 × capacity (20,000), the least recent items are evicted down to capacity. A conversion recalls items
 //! whose reading (2–16 characters) occurs in its reading, longest first then most recent, at most 24
 //! (`InputHistory::recall`).
 //!
@@ -38,6 +41,7 @@ use std::path::Path;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::signs;
 use crate::error::{Error, Result};
 use crate::features::{Inputs, Vocab};
 use crate::lexicon::{kata_to_hira, Edge};
@@ -267,7 +271,8 @@ const INTERJECTIONS: &[&str] = &[
 
 /// A segment's part of speech, guessed from its surface (the dictionary has none), or from the kind of the
 /// registered word it is (`kind`): names, places, organizations and products are proper nouns, other nouns nouns,
-/// phrases other words, adjectives adjectives. Otherwise: no letter at all (symbols, punctuation) is not a content word; in hiragana alone,
+/// phrases other words, adjectives adjectives. Otherwise: no letter at all (symbols, punctuation) and a sign (1️⃣, ²)
+/// are not a content word; in hiragana alone,
 /// one character (a particle) or one of the common function words (`FUNCTION_WORDS`) is not one either, a pronoun or
 /// formal noun (`NOUNS`) is a noun, an interjection another word, a word ending in an u-row kana or い (the dictionary form) a verb or
 /// adjective, anything else another word; お / ご / 御 then kanji (a
@@ -283,7 +288,7 @@ pub fn part_of_speech(surface: &str, kind: Option<Kind>) -> u8 {
         };
     }
     let chars: Vec<char> = surface.chars().collect();
-    if !chars.iter().any(|c| c.is_alphanumeric()) {
+    if !chars.iter().any(|c| c.is_alphanumeric()) || signs::is_sign(surface) {
         return POS_NONE;
     }
     if chars.iter().all(|&c| is_hiragana(c)) {
@@ -353,7 +358,8 @@ pub fn written<'a>(segments: impl IntoIterator<Item = (&'a str, &'a str)>, kind:
 }
 
 /// A commit's words: (reading start, end, surface, part of speech) for each segment and run of two or three, as
-/// export_hist.py's `words` over the analyzers' shared boundaries.
+/// export_hist.py's `words` over the analyzers' shared boundaries. What it does not have: one of the `signs` chosen for
+/// a word is also taken by itself, without a part of speech, and an emoji is in no run (training had none).
 pub fn words(segments: &[Written]) -> Vec<(usize, usize, String, u8)> {
     let mut reading_at = vec![0usize];
     let mut surface_at = vec![0usize];
@@ -362,9 +368,18 @@ pub fn words(segments: &[Written]) -> Vec<(usize, usize, String, u8)> {
         surface_at.push(surface_at.last().unwrap() + w.surface.chars().count());
     }
     let mut out = Vec::new();
+    let is_emoji = |w: &Written| w.pos == POS_NONE && signs::version(&w.surface).is_some();
+    // (not punctuation, 、 and ー, nor what one typed as it is)
+    let is_chosen = |w: &Written| {
+        w.pos == POS_NONE && signs::is_sign(&w.surface) && w.reading.chars().any(|c| c.is_alphanumeric() && c != 'ー')
+            && signs::normalized(&w.surface) != signs::normalized(&w.reading)
+    };
     for i in 0..segments.len() {
+        if is_emoji(&segments[i]) || is_chosen(&segments[i]) {
+            out.push((reading_at[i], reading_at[i + 1], segments[i].surface.clone(), POS_NONE));
+        }
         for k in 1..=MAX_RUN {
-            if i + k > segments.len() {
+            if i + k > segments.len() || is_emoji(&segments[i + k - 1]) {
                 break;
             }
             let (o1, o2, r1, r2) = (surface_at[i], surface_at[i + k], reading_at[i], reading_at[i + k]);
@@ -483,6 +498,10 @@ impl InputHistory {
         }
         let entry = self.entries.get_mut(&key).unwrap();
         entry.count = entry.count.saturating_add(1);
+        // A sign may be registered as a word later, or no longer be one. Any other word keeps its first time's.
+        if (entry.pos == POS_NONE) != (pos == POS_NONE) {
+            entry.pos = pos;
+        }
         entry.last = self.sentence;
         entry.left = left;
         entry.right = right;
@@ -508,8 +527,8 @@ impl InputHistory {
         }
     }
 
-    /// The items whose reading (2 to 16 characters) occurs in `reading` (hiragana or katakana): the longest first,
-    /// then the most recent, at most `limit`. Among equals, the earlier in `reading`, then the earlier added (Python's
+    /// The items with a part of speech (no signs) whose reading (2 to 16 characters) occurs in `reading` (hiragana or
+    /// katakana): the longest first, then the most recent, at most `limit`. Among equals, the earlier in `reading`, then the earlier added (Python's
     /// set order, which export_hist.py leaves them in, is arbitrary).
     pub fn recall(&self, reading: &str, limit: usize) -> Vec<Item> {
         let reading: Vec<char> = reading.chars().map(kata_to_hira).collect();
@@ -524,6 +543,9 @@ impl InputHistory {
                 }
                 for surface in self.by_reading.get(&sub).into_iter().flatten() {
                     let entry = &self.entries[&(sub.clone(), surface.clone())];
+                    if entry.pos == POS_NONE {
+                        continue;
+                    }
                     found.push((j - i, entry.last, i, entry.seq, sub.clone(), surface, entry));
                 }
             }
@@ -826,6 +848,45 @@ mod tests {
         assert_eq!(h.surfaces("さき"), ["﨑", "先", "崎"]);
         assert_eq!(h.surfaces("しつ"), ["𠮟"]);
         assert!(h.surfaces("き").is_empty() && h.surfaces("。").is_empty() && h.surfaces("さ").is_empty());
+    }
+
+    #[test]
+    fn a_sign_is_kept_for_its_reading_alone() {
+        let mut h = InputHistory::new();
+        h.record(&segments(&[("すし", "寿司"), ("すし", "🍣"), ("を", "を"), ("たべる", "食べる"), ("いち", "1️⃣")]));
+        assert_eq!(h.surfaces("すし"), ["🍣", "寿司"]);
+        assert_eq!(h.surfaces("いち"), ["1️⃣"]);
+        // in no run with what is around it, and never recalled
+        let kept: Vec<String> = h.items().into_iter().map(|i| i.surface).collect();
+        assert_eq!(kept, ["寿司", "🍣", "を食べる", "食べる", "1️⃣"]);
+        let recalled: Vec<String> = h.recall("すしすしをたべるいち", MAX_ITEMS).into_iter().map(|i| i.surface).collect();
+        assert_eq!(recalled, ["を食べる", "食べる", "寿司"]);
+        // ❤ is in no table (❤️ is), and 、 is what one typed
+        h.record(&segments(&[("はーと", "❤"), ("、", "、")]));
+        assert!(h.surfaces("はーと").is_empty() && h.surfaces("、").is_empty());
+        // ² is not, though 2 is no word either
+        h.record(&segments(&[("2", "²"), ("ー", "−"), ("²", "²")]));
+        assert!(h.surfaces("2") == ["²"] && h.surfaces("ー").is_empty() && h.surfaces("²").is_empty());
+        // other signs too, in the runs they were always in
+        h.record(&segments(&[("みぎ", "右"), ("やじるし", "→"), ("ひだり", "左"), ("にじょう", "²")]));
+        assert_eq!((h.surfaces("やじるし"), h.surfaces("にじょう")), (vec!["→"], vec!["²"]));
+        assert!(h.recall("やじるし", MAX_ITEMS).is_empty());
+        assert_eq!(h.surfaces("みぎやじるしひだり"), ["右→左"]);
+        let back = InputHistory::parse(&h.to_tsv(), Path::new("x")).unwrap();
+        assert_eq!(back.surfaces("すし"), ["🍣", "寿司"]);
+        assert_eq!(back.recall("すし", MAX_ITEMS), h.recall("すし", MAX_ITEMS));
+    }
+
+    #[test]
+    fn an_emoji_is_recalled_only_as_a_registered_word() {
+        let mut h = InputHistory::new();
+        for (pos, recalled) in [(POS_NONE, false), (POS_NOUN, true), (POS_NONE, false)] {
+            let mut written = segments(&[("はーと", "❤️")]);
+            written[0].pos = pos;
+            h.record(&written);
+            assert_eq!(h.surfaces("はーと"), ["❤️"]);
+            assert_eq!(!h.recall("はーと", MAX_ITEMS).is_empty(), recalled);
+        }
     }
 
     #[test]

@@ -1311,6 +1311,7 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
                                 user: false,
                                 english: false,
                                 partial: false,
+                                sign: false,
                             });
                         }
                     }

@@ -165,6 +165,7 @@ All strings are NUL-terminated UTF-8. Every function returns `MITSUME_OK` (`0`) 
    - `mitsume_conversion_split` — enter segment-editing mode for a chosen candidate.
    - `mitsume_conversion_segment_candidates` / `mitsume_conversion_choose` — re-select a single segment.
    - `mitsume_conversion_span_candidates` / `mitsume_conversion_choose_span` — re-select across multiple adjacent segments.
+   - `mitsume_engine_set_emoji` — the newest version of Unicode Emoji the system's font draws, so that no candidate shows as a box; `MitsumeCandidate.sign` marks the emoji and other signs among the candidates, and `mitsume_conversion_has_signs` tells whether a span has any.
    - `mitsume_conversion_resize` — shift a segment boundary by `delta` lattice positions.
    - `mitsume_conversion_commit` + `mitsume_input_history_record` — record confirmed commits into decode-time history and neural input history.
 

@@ -129,7 +129,7 @@ if resized {
 }
 ```
 
-`segment_candidates` and `span_candidates` also offer the single kanji read as the whole span that the lattice lacks (`ぼう`: 望), after the other full-span candidates and before the partial ones; see [Single Kanji](dictionaries-and-personalization.md#6-single-kanji). Such a candidate always has an empty `path`: choosing it gives the segment an edge, not the candidate.
+`segment_candidates` and `span_candidates` also offer what the lattice lacks for the whole span: the emoji and other signs it names (`すし`: 🍣, `やじるし`: →, `Candidate.sign`), the first twenty right after the candidates at the front and the others (a symbol's, all of them) after the other full-span candidates, and the single kanji read so (`ぼう`: 望), after all of these and before the partial ones; see [Single Kanji](dictionaries-and-personalization.md#6-single-kanji) and [Emoji and Other Signs](dictionaries-and-personalization.md#7-emoji-and-other-signs). `Engine::has_signs` tells whether a span has any. Such a candidate always has an empty `path`: choosing it gives the segment an edge, not the candidate.
 
 ## 6. Dictionaries, Writer Style, and Commit History
 

@@ -1101,6 +1101,7 @@ impl GgmlRuntime {
                 english: false,
                 user: false,
                 partial: false,
+                sign: false,
             }]);
         }
 

@@ -17,6 +17,7 @@ use mitsume_core::lm_plan::{
 use mitsume_core::prefix_window::PrefixWindow;
 use mitsume_core::pruner_plan::{surface_lengths, surface_word_buckets, EdgeStackPlan};
 use mitsume_core::romaji::{Chunk, RomajiRule, RomajiTable};
+use mitsume_core::signs;
 use mitsume_core::user_lexicon::{Entry, Kind as UserKind, Scoring};
 use mitsume_core::{Backend, Candidate, CharWidth, Committed, Conversion, Engine, EngineConfig, Error, History,
                    HistoryScoring, InputHistory, Inputs, Lexicon, Segment, Style, UserLexicon, Vocab};
@@ -97,6 +98,7 @@ pub struct MitsumeCandidate {
     pub english: bool,
     pub user: bool,
     pub partial: bool,
+    pub sign: bool,
 }
 
 #[repr(C)]
@@ -582,6 +584,7 @@ fn candidate_list(candidates: Vec<Candidate>) -> MitsumeCandidateList {
         .into_iter()
         .map(|c| MitsumeCandidate {
             text: c_string(&c.text), score: c.score, english: c.english, user: c.user, partial: c.partial,
+            sign: c.sign,
         })
         .collect();
     MitsumeCandidateList { count: items.len(), items: Box::into_raw(items).cast() }
@@ -741,6 +744,17 @@ pub unsafe extern "C" fn mitsume_conversion_span_candidates(engine: *mut Mitsume
         *out = candidate_list(engine.0.span_candidates(&mut conversion.0, first as usize, last as usize, k as usize)?);
         Ok(())
     })
+}
+
+/// Whether segments `first..=last` have signs among their candidates; false if there are no such segments.
+///
+/// # Safety
+/// `engine` is NULL or the engine that opened `conversion`, which is NULL or open.
+#[no_mangle]
+pub unsafe extern "C" fn mitsume_conversion_has_signs(engine: *const MitsumeEngine, conversion: *mut MitsumeConversion,
+                                                      first: u32, last: u32) -> bool {
+    let (Some(engine), Some(conversion)) = (engine.as_ref(), conversion.as_mut()) else { return false };
+    catch_unwind(AssertUnwindSafe(|| engine.0.has_signs(&mut conversion.0, first as usize, last as usize))).unwrap_or(false)
 }
 
 /// # Safety
@@ -1476,6 +1490,18 @@ pub unsafe extern "C" fn mitsume_engine_set_char_width(engine: *mut MitsumeEngin
             other => return Err(invalid(&format!("unknown char width {other}"))),
         };
         engine.0.set_char_width(width);
+        Ok(())
+    })
+}
+
+/// The newest version of Unicode Emoji whose emoji are offered: (15, 1) for E15.1, (0, 0) for no signs at all.
+///
+/// # Safety
+/// `engine` is open.
+#[no_mangle]
+pub unsafe extern "C" fn mitsume_engine_set_emoji(engine: *mut MitsumeEngine, major: u8, minor: u8) -> i32 {
+    guard(|| {
+        engine.as_mut().ok_or_else(|| invalid("engine is NULL"))?.0.set_emoji(signs::Version(major, minor));
         Ok(())
     })
 }

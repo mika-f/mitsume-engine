@@ -42,6 +42,7 @@ use rustc_hash::FxHashMap;
 
 use crate::error::{Error, Result};
 use crate::lexicon::{kata_to_hira, Edge};
+use crate::signs;
 
 /// The first line of the file.
 pub const FORMAT: &str = "# mitsume history 1";
@@ -463,7 +464,8 @@ impl History {
     /// Learned multi-character non-hiragana spellings (proper nouns, fandom compounds, abbreviations) whose
     /// reading matches a span `[start, end)` in `reading` (hiragana). Requires either an explicit user choice
     /// (`chosen > 0`) or repeated confirmation (`count >= 2`) so accidental one-off misconversions are never
-    /// injected as dynamic lattice edges.
+    /// injected as dynamic lattice edges. Never one of the `signs` (🍣 for すし, in a file written before
+    /// `Engine::commit` left them out): the user chooses those on the list, and no reading converts to one by itself.
     pub fn oov_matches(&self, reading: &str) -> Vec<(u16, u16, &str)> {
         if self.items.is_empty() || self.max_reading < 2 {
             return Vec::new();
@@ -494,7 +496,7 @@ impl History {
                         if item.surface == item.reading {
                             continue;
                         }
-                        if item.surface.chars().all(is_hiragana) {
+                        if item.surface.chars().all(is_hiragana) || signs::is_sign(&item.surface) {
                             continue;
                         }
                         out.push((s as u16, (s + len) as u16, item.surface.as_str()));

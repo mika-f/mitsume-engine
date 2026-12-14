@@ -1358,16 +1358,18 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
         let base_prior = bi_fused[0].score;
         let mut scored: Vec<(usize, f32)> = (0..n)
             .map(|i| {
-                let prior_term = if let Some(epw) = cfg.exact_pruner_weight {
-                    if epw == 0.0 || bi_fused[i].path.is_empty() {
+                let preserved = engine.path_preserved_bonus(conv, &bi_fused[i].path);
+                let (prior_term, bonus_restore) = if let Some(epw) = cfg.exact_pruner_weight {
+                    let pt = if epw == 0.0 || bi_fused[i].path.is_empty() {
                         0.0
                     } else {
                         epw * engine.crf_path_score(conv, &bi_fused[i].path)
-                    }
+                    };
+                    (pt, (1.0 - epw).max(0.0) * preserved)
                 } else {
-                    cfg.prior_weight * (bi_fused[i].score - base_prior)
+                    (cfg.prior_weight * (bi_fused[i].score - base_prior), (1.0 - cfg.prior_weight).max(0.0) * preserved)
                 };
-                let sc = fwd_lp[i] + eff_rw * rev_out[i] + cfg.rc * rev_ctx[i] + prior_term;
+                let sc = fwd_lp[i] + eff_rw * rev_out[i] + cfg.rc * rev_ctx[i] + prior_term + bonus_restore;
                 (i, sc)
             })
             .collect();

@@ -1310,84 +1310,103 @@ impl<B: Backend> Engine<B> {
     fn overlay(&self, reading: &str, edges: &mut Vec<Edge>) -> (Vec<bool>, Vec<f32>) {
         let mut user = vec![false; edges.len()];
         let mut bonus = vec![0f32; edges.len()];
-        if self.user.is_empty() {
+        let hist_oov = self.history.oov_matches(reading);
+        if self.user.is_empty() && hist_oov.is_empty() {
             return (user, bonus);
         }
-        let mut offsets: Vec<usize> = Vec::with_capacity(reading.len() / 2 + 1);
-        let mut chars: Vec<char> = Vec::with_capacity(reading.len() / 2 + 1);
-        for (i, c) in reading.char_indices() {
-            offsets.push(i);
-            chars.push(c);
-        }
-        offsets.push(reading.len());
-        let n = chars.len();
-        let longest = self.user.max_reading_chars().min(n);
-        // (entry, start, length, the adjective's form if not the entry as registered): the lexicon's order, then the
-        // position.
-        // Prune candidate lengths using each starting character's length bitmask so non-matching spans skip hashing.
-        let mut matches: Vec<(u32, usize, usize, Option<&Form>)> = Vec::new();
-        for s in 0..n {
-            let max_len = longest.min(n - s);
-            let mut mask = self.user.length_mask_for(chars[s]);
-            if max_len < 64 {
-                mask &= (1u64 << max_len) - 1;
-            }
-            while mask != 0 {
-                let len = mask.trailing_zeros() as usize + 1;
-                mask &= mask - 1;
-                let span = &reading[offsets[s]..offsets[s + len]];
-                matches.extend(self.user.with_reading(span).iter().map(|&i| (i, s, len, None)));
-                matches.extend(self.user.forms_with_reading(span).iter().map(|(i, form)| (*i, s, len, Some(form))));
-            }
-        }
-        if matches.is_empty() {
-            return (user, bonus);
-        }
-        matches.sort_unstable_by_key(|&(i, s, len, _)| (i, s, len));
         // Index existing edges by (start, end) once so duplicate detection is O(1) amortized instead of O(M * E).
         let mut by_span: FxHashMap<(u16, u16), Vec<usize>> = FxHashMap::default();
         by_span.reserve(edges.len() / 4);
         for (idx, edge) in edges.iter().enumerate() {
             by_span.entry((edge.start, edge.end)).or_default().push(idx);
         }
-        // Decided over the dictionary's edges alone, before the user's join them: the lexicon's order does not matter.
-        let users: Vec<bool> = matches.iter().map(|&(i, s, len, form)| {
-            let entry = &self.user.entries()[i as usize];
-            entry.kind != user_lexicon::Kind::Adjective
-                || surely_adjective(edges, &by_span, &chars, &reading[offsets[s + len]..], s, s + len, entry, form)
-        }).collect();
-        let now = self.now();
-        for ((i, s, len, form), users) in matches.into_iter().zip(users) {
-            let entry = &self.user.entries()[i as usize];
-            let surface = form.map_or(entry.surface.as_str(), |f| f.surface.as_str());
-            let (start, end) = (s as u16, (s + len) as u16);
-            let b = user_lexicon::bonus(entry, &self.config.user, now);
-            let existing = by_span
-                .get(&(start, end))
-                .and_then(|indices| indices.iter().copied().find(|&e| edges[e].surface == surface));
-            match existing {
-                Some(_) if !users => {}
-                Some(e) => {
-                    let edge = &mut edges[e];
-                    if edge.kinds & KIND_DICT != 0 {
-                        edge.mozc_rank = 0;
-                    } else if edge.kinds & KIND_SUDACHI != 0 {
-                        edge.sudachi_rank = 0;
+        if !self.user.is_empty() {
+            let mut offsets: Vec<usize> = Vec::with_capacity(reading.len() / 2 + 1);
+            let mut chars: Vec<char> = Vec::with_capacity(reading.len() / 2 + 1);
+            for (i, c) in reading.char_indices() {
+                offsets.push(i);
+                chars.push(c);
+            }
+            offsets.push(reading.len());
+            let n = chars.len();
+            let longest = self.user.max_reading_chars().min(n);
+            // (entry, start, length, the adjective's form if not the entry as registered): the lexicon's order, then the
+            // position.
+            // Prune candidate lengths using each starting character's length bitmask so non-matching spans skip hashing.
+            let mut matches: Vec<(u32, usize, usize, Option<&Form>)> = Vec::new();
+            for s in 0..n {
+                let max_len = longest.min(n - s);
+                let mut mask = self.user.length_mask_for(chars[s]);
+                if max_len < 64 {
+                    mask &= (1u64 << max_len) - 1;
+                }
+                while mask != 0 {
+                    let len = mask.trailing_zeros() as usize + 1;
+                    mask &= mask - 1;
+                    let span = &reading[offsets[s]..offsets[s + len]];
+                    matches.extend(self.user.with_reading(span).iter().map(|&i| (i, s, len, None)));
+                    matches.extend(self.user.forms_with_reading(span).iter().map(|(i, form)| (*i, s, len, Some(form))));
+                }
+            }
+            if !matches.is_empty() {
+                matches.sort_unstable_by_key(|&(i, s, len, _)| (i, s, len));
+                // Decided over the dictionary's edges alone, before the user's join them: the lexicon's order does not matter.
+                let users: Vec<bool> = matches.iter().map(|&(i, s, len, form)| {
+                    let entry = &self.user.entries()[i as usize];
+                    entry.kind != user_lexicon::Kind::Adjective
+                        || surely_adjective(edges, &by_span, &chars, &reading[offsets[s + len]..], s, s + len, entry, form)
+                }).collect();
+                let now = self.now();
+                for ((i, s, len, form), users) in matches.into_iter().zip(users) {
+                    let entry = &self.user.entries()[i as usize];
+                    let surface = form.map_or(entry.surface.as_str(), |f| f.surface.as_str());
+                    let (start, end) = (s as u16, (s + len) as u16);
+                    let b = user_lexicon::bonus(entry, &self.config.user, now);
+                    let existing = by_span
+                        .get(&(start, end))
+                        .and_then(|indices| indices.iter().copied().find(|&e| edges[e].surface == surface));
+                    match existing {
+                        Some(_) if !users => {}
+                        Some(e) => {
+                            let edge = &mut edges[e];
+                            if edge.kinds & KIND_DICT != 0 {
+                                edge.mozc_rank = 0;
+                            } else if edge.kinds & KIND_SUDACHI != 0 {
+                                edge.sudachi_rank = 0;
+                            }
+                            // Two entries can write one edge (a noun, and an adjective's form): the larger bonus.
+                            bonus[e] = if user[e] { bonus[e].max(b) } else { b };
+                            user[e] = true;
+                        }
+                        None => {
+                            let new_idx = edges.len();
+                            edges.push(Edge {
+                                start, end, surface: surface.to_string(), kinds: KIND_DICT, mozc_rank: 0,
+                                mozc_cost: entry.kind.mozc_cost(), sudachi_rank: NO_RANK, sudachi_cost: -1,
+                            });
+                            user.push(users);
+                            bonus.push(if users { b } else { 0.0 });
+                            by_span.entry((start, end)).or_default().push(new_idx);
+                        }
                     }
-                    // Two entries can write one edge (a noun, and an adjective's form): the larger bonus.
-                    bonus[e] = if user[e] { bonus[e].max(b) } else { b };
-                    user[e] = true;
                 }
-                None => {
-                    let new_idx = edges.len();
-                    edges.push(Edge {
-                        start, end, surface: surface.to_string(), kinds: KIND_DICT, mozc_rank: 0,
-                        mozc_cost: entry.kind.mozc_cost(), sudachi_rank: NO_RANK, sudachi_cost: -1,
-                    });
-                    user.push(users);
-                    bonus.push(if users { b } else { 0.0 });
-                    by_span.entry((start, end)).or_default().push(new_idx);
-                }
+            }
+        }
+        // Auto-overlay OOV personal/fandom words from confirmed commit history (`chosen > 0 || count >= 2`)
+        // when the exact (start, end, surface) edge does not yet exist in the dictionary lattice.
+        for (start, end, surface) in hist_oov {
+            let exists = by_span
+                .get(&(start, end))
+                .is_some_and(|indices| indices.iter().any(|&e| edges[e].surface == surface));
+            if !exists {
+                let new_idx = edges.len();
+                edges.push(Edge {
+                    start, end, surface: surface.to_string(), kinds: KIND_DICT, mozc_rank: 10,
+                    mozc_cost: user_lexicon::Kind::Product.mozc_cost(), sudachi_rank: NO_RANK, sudachi_cost: -1,
+                });
+                user.push(false);
+                bonus.push(0.0);
+                by_span.entry((start, end)).or_default().push(new_idx);
             }
         }
         (user, bonus)
@@ -1835,6 +1854,30 @@ impl<B: Backend> Engine<B> {
         let last = *path.last().unwrap() as usize;
         score += dot(&conversion.left[last * dim..(last + 1) * dim], eos_vec) * scale;
         score
+    }
+
+    /// Computes the preserved personalization bonus for a full candidate `path` during Tier-3 exact
+    /// verification so user lexicon words (`1.15x`), confirmed history (`0.65x`), and active explicit
+    /// writing-style choices (`+12.0` for `style_sensitive` edges on the Pruner's 1-best path) are not
+    /// attenuated by `prior_weight` / `exact_pruner_weight`. Returns `0.0` on cold start.
+    pub fn path_preserved_bonus(&self, conversion: &Conversion, path: &[u32]) -> f32 {
+        if path.is_empty() || (conversion.saved_bonus.is_empty() && conversion.style_sensitive.is_empty()) {
+            return 0.0;
+        }
+        let s1_best: &[u32] = conversion.candidates.first().map_or(&[], |c| c.path.as_slice());
+        let mut total = 0.0f32;
+        for &edge_u32 in path {
+            let e = edge_u32 as usize;
+            let b = conversion.saved_bonus.get(e).copied().unwrap_or(0.0);
+            if b != 0.0 {
+                let mult = if conversion.user.get(e).copied().unwrap_or(false) { 1.15 } else { 0.65 };
+                total += b * mult;
+            }
+            if conversion.style_sensitive.get(e).copied().unwrap_or(false) && s1_best.contains(&edge_u32) {
+                total += 12.0;
+            }
+        }
+        total
     }
 
     #[allow(clippy::too_many_arguments)]

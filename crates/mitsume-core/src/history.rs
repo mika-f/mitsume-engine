@@ -460,6 +460,51 @@ impl History {
         &self.items
     }
 
+    /// Learned multi-character non-hiragana spellings (proper nouns, fandom compounds, abbreviations) whose
+    /// reading matches a span `[start, end)` in `reading` (hiragana). Requires either an explicit user choice
+    /// (`chosen > 0`) or repeated confirmation (`count >= 2`) so accidental one-off misconversions are never
+    /// injected as dynamic lattice edges.
+    pub fn oov_matches(&self, reading: &str) -> Vec<(u16, u16, &str)> {
+        if self.items.is_empty() || self.max_reading < 2 {
+            return Vec::new();
+        }
+        let mut offsets: Vec<usize> = Vec::with_capacity(reading.len() / 2 + 1);
+        for (i, _) in reading.char_indices() {
+            offsets.push(i);
+        }
+        offsets.push(reading.len());
+        let n = offsets.len() - 1;
+        let max_len = self.max_reading.min(16).min(n);
+        let mut out = Vec::new();
+        for s in 0..n {
+            for len in 1..=max_len.min(n - s) {
+                let slice = &reading[offsets[s]..offsets[s + len]];
+                if !self.prefixes.contains_key(slice) {
+                    break;
+                }
+                if len < 2 {
+                    continue;
+                }
+                if let Some(indices) = self.by_reading.get(slice) {
+                    for &idx in indices {
+                        let item = &self.items[idx as usize];
+                        if item.chosen == 0 && item.count < 2 {
+                            continue;
+                        }
+                        if item.surface == item.reading {
+                            continue;
+                        }
+                        if item.surface.chars().all(is_hiragana) {
+                            continue;
+                        }
+                        out.push((s as u16, (s + len) as u16, item.surface.as_str()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// The learned spellings, the least recently committed first (then by reading and surface): the file's order.
     pub fn by_time(&self) -> Vec<&Learned> {
         let mut items: Vec<&Learned> = self.items.iter().collect();
@@ -1387,5 +1432,25 @@ mod tests {
         assert_eq!(width_pairs(&edges, CharWidth::Half), [(0, 1), (3, 4)]);
         assert_eq!(half_width("ＨＪ　ｘ").as_deref(), Some("HJ x"));
         assert_eq!(half_width("HJ"), None);
+    }
+
+    #[test]
+    fn oov_matches_requires_chosen_or_repeated_confirmation() {
+        let mut h = History::new();
+        // Single non-chosen commit must NOT be injected as an OOV lattice edge (prevents accidental misconversion lock-in)
+        h.commit("ときおか", &[Committed { start: 0, end: 4, surface: "時オカ".into(), chosen: false }], 100, |_, _| false).unwrap();
+        assert!(h.oov_matches("ときおかしよう").is_empty());
+
+        // Second confirmation reaches count == 2 -> overlaid
+        h.commit("ときおか", &[Committed { start: 0, end: 4, surface: "時オカ".into(), chosen: false }], 200, |_, _| false).unwrap();
+        assert_eq!(h.oov_matches("ときおかしよう"), vec![(0, 4, "時オカ")]);
+
+        // Explicit user choice (chosen == true) overlays immediately on count == 1
+        h.commit("きょうだいかがみ", &[Committed { start: 0, end: 8, surface: "兄弟鏡".into(), chosen: true }], 300, |_, _| false).unwrap();
+        assert_eq!(h.oov_matches("ぶじにきょうだいかがみをげと"), vec![(3, 11, "兄弟鏡")]);
+
+        // Pure hiragana is skipped (already covered by lattice passthrough)
+        h.commit("わちゃわちゃ", &[Committed { start: 0, end: 6, surface: "わちゃわちゃ".into(), chosen: true }], 400, |_, _| false).unwrap();
+        assert!(h.oov_matches("わちゃわちゃしてる").is_empty());
     }
 }

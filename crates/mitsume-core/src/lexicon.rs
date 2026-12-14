@@ -59,6 +59,7 @@ struct Candidate<'a> {
     mozc_cost: i32,
     sudachi_rank: u8,
     sudachi_cost: i32,
+    from_extra: bool,
 }
 
 impl<'a> Candidate<'a> {
@@ -76,6 +77,7 @@ impl<'a> Candidate<'a> {
         let mut edge = Self {
             start: start as u16, end: end as u16, surface, prefix, kinds: kind,
             mozc_rank: NO_RANK as u8, mozc_cost: -1, sudachi_rank: NO_RANK as u8, sudachi_cost: -1,
+            from_extra: false,
         };
         if rank < NO_RANK {
             if kind == KIND_DICT {
@@ -89,17 +91,48 @@ impl<'a> Candidate<'a> {
         edge
     }
 
+    fn new_extra(start: usize, end: usize, surface: Cow<'a, str>, prefix: u64, rank: u16, cost: i32) -> Self {
+        let mut edge = Self::new_prefixed(start, end, surface, prefix, KIND_DICT, rank, cost);
+        edge.from_extra = true;
+        edge
+    }
+
     fn protected(&self) -> bool {
         self.kinds & (KIND_PASS | KIND_NUM | KIND_LATIN) != 0
     }
 
     /// The cap keeps lower values first in the learned order (`cap`); ties keep the lattice order.
+    /// Extra-dictionary edges always sort strictly AFTER system dictionary and rule edges so a large
+    /// extra dictionary (e.g. mozcdic-ut 2.2M entries) can never evict core system vocabulary at the
+    /// 128-edge lattice cap; longer extra proper nouns (`len >= 3`) take priority over short 1–2 char extras.
     fn priority(&self) -> u16 {
+        let reading_len = usize::from(self.end.wrapping_sub(self.start));
+        if self.from_extra {
+            return if reading_len >= 3 {
+                (cap::CELLS + 1) as u16
+            } else {
+                (cap::CELLS + 2) as u16
+            };
+        }
         cap_priority(u16::from(self.mozc_rank), u16::from(self.sudachi_rank),
-                     usize::from(self.end.wrapping_sub(self.start)), self.surface.chars().count())
+                     reading_len, self.surface.chars().count())
     }
 
     fn merge(&mut self, other: &Self) {
+        // System dictionary entries always take strict precedence over extra-dictionary duplicates,
+        // preserving exact system Mozc/Sudachi ranks and costs untouched.
+        if !self.from_extra && other.from_extra {
+            return;
+        }
+        if self.from_extra && !other.from_extra {
+            self.kinds = other.kinds;
+            self.mozc_rank = other.mozc_rank;
+            self.mozc_cost = other.mozc_cost;
+            self.sudachi_rank = other.sudachi_rank;
+            self.sudachi_cost = other.sudachi_cost;
+            self.from_extra = false;
+            return;
+        }
         self.kinds |= other.kinds;
         if other.mozc_rank < self.mozc_rank {
             self.mozc_rank = other.mozc_rank;
@@ -169,7 +202,7 @@ fn cap_start(edges: &mut [Candidate<'_>], limit: usize) {
     if edges.len() <= limit {
         return;
     }
-    let mut ranks = [0usize; cap::CELLS + 1];
+    let mut ranks = [0usize; cap::CELLS + 3];
     let mut protected = 0;
     for edge in edges.iter() {
         if edge.protected() {
@@ -717,20 +750,23 @@ impl Lexicon {
                     }
                 }
                 if !self.extras.is_empty() && length <= MAX_EXTRA_READING_CHARS {
+                    let extra_take = if length <= 2 { 4 } else { EXTRA_LATTICE_PER_READING };
                     for (ei, extra) in self.extras.iter().enumerate() {
                         let idx = extra_found[ei][length - 1];
                         if idx != u32::MAX {
                             for (rank, (surface, cost, prefix)) in extra
                                 .dict()
                                 .mozc_cached(idx as usize)
-                                .take(EXTRA_LATTICE_PER_READING)
+                                .take(extra_take)
                                 .enumerate()
                             {
-                                // Start rank at 1 so pre-existing system rank-0 entries keep their exact Mozc cost
-                                // on merge, while novel extra-dictionary words remain high priority under the 128 cap.
-                                let r = (rank + 1).min((NO_RANK - 1) as usize) as u16;
-                                ordered.push(Candidate::new_prefixed(
-                                    start, end, Cow::Borrowed(surface), prefix, KIND_DICT, r, cost,
+                                // Use rank >= 10 (Pruner bucket 6) and floor cost >= 7000 so novel extra-dict words
+                                // never impersonate top-frequency core Mozc entries or cost=0 traps, while `from_extra`
+                                // ensures system dictionary entries are never overwritten or evicted at the 128 cap.
+                                let r = (rank + 10).min((NO_RANK - 1) as usize) as u16;
+                                let safe_cost = cost.max(7000);
+                                ordered.push(Candidate::new_extra(
+                                    start, end, Cow::Borrowed(surface), prefix, r, safe_cost,
                                 ));
                             }
                         }
@@ -947,5 +983,32 @@ mod tests {
         assert!(after.iter().any(|e| e.surface == "進行"));
         assert!(!after.iter().any(|e| e.surface == "深紅"));
         assert!(!after.iter().any(|e| e.surface == "Kubernetes"));
+    }
+
+    #[test]
+    fn extra_dictionaries_never_evict_or_overwrite_system_words() {
+        // Build 127 system entries at start=0 so a 128-edge cap leaves almost no room
+        let sys_words: Vec<(String, i32)> = (0..120).map(|i| (format!("語{i}"), 4000 + i * 10)).collect();
+        let sys_refs: Vec<(&str, i32)> = sys_words.iter().map(|(s, c)| (s.as_str(), *c)).collect();
+        let sys: &[(&str, &[(&str, i32)])] = &[("かき", &sys_refs)];
+        let mut lex = Lexicon::new(Dictionary::from_bytes(crate::dictionary::for_tests(sys)).unwrap());
+
+        // Extra dict duplicates a low-rank system word ("語119") at rank 0 with cost 0 AND adds 16 novel entries
+        let mut tsv = String::from("かき\t0\t0\t0\t語119\n");
+        for i in 0..16 {
+            tsv.push_str(&format!("かき\t0\t0\t8000\t外部語{i}\n"));
+        }
+        let (bytes, _) = crate::extra_dict::compile_text(&tsv).unwrap();
+        lex.add_extra(ExtraDict::from_dictionary("ut".into(), Dictionary::from_bytes(bytes).unwrap()));
+
+        let (_, edges) = lex.lattice("かき");
+        // Every single system word (including rank 119) MUST survive untouched with its original rank and cost!
+        for i in 0..120 {
+            let surf = format!("語{i}");
+            let e = edges.iter().find(|e| e.start == 0 && e.end == 2 && e.surface == surf)
+                .unwrap_or_else(|| panic!("system word {surf} was evicted by extra_dict!"));
+            assert_eq!(e.mozc_rank, i as u16);
+            assert_eq!(e.mozc_cost, 4000 + i * 10);
+        }
     }
 }

@@ -61,8 +61,9 @@ const SUDACHI_NAME_POS: [&str; 3] = ["名詞", "固有名詞", "人名"];
 pub fn build(mozc_dir: &Path, sudachi_dir: &Path, top_n: usize, top_n_sudachi: usize, max_span: usize)
              -> Result<Vec<u8>> {
     let name_ids = mozc_name_ids(mozc_dir)?;
-    let mozc = top_entries(read_mozc(mozc_dir, max_span, Some(&name_ids))?, top_n, true);
-    let sudachi = top_entries(read_sudachi(sudachi_dir, max_span, &mozc)?, top_n_sudachi, true);
+    let mut mozc = top_entries(read_mozc(mozc_dir, max_span, Some(&name_ids))?, top_n, true);
+    let mut sudachi = top_entries(read_sudachi(sudachi_dir, max_span, &mozc)?, top_n_sudachi, true);
+    filter_cross_reading_traps(&mut mozc, &mut sudachi);
     Ok(serialize(&mozc, &sudachi, top_n, max_span))
 }
 
@@ -165,6 +166,155 @@ fn read_sudachi(dir: &Path, max_span: usize, mozc: &Lists) -> Result<Vec<Row>> {
         })?;
     }
     Ok(entries)
+}
+
+const CROSS_READING_GAP_MOZC: i32 = 1800;
+const CROSS_READING_GAP_SUDACHI: i32 = 2500;
+const CROSS_READING_MIN_MAIN_COST: i32 = 1000;
+const CROSS_READING_DEMOTE_COST: i32 = 14500;
+
+fn has_cjk_kanji(s: &str) -> bool {
+    s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c))
+}
+
+fn is_pure_kana(s: &str) -> bool {
+    s.chars().all(|c| ('\u{3041}'..='\u{3096}').contains(&c) || ('\u{30A1}'..='\u{30FA}').contains(&c) || c == 'ー')
+}
+
+/// Maps a hiragana character to its unvoiced base (folding yotsugana ず/づ and じ/ぢ) for rendaku checks.
+fn unvoiced_kana_class(c: char) -> char {
+    match c {
+        'が' => 'か', 'ぎ' => 'き', 'ぐ' => 'く', 'げ' => 'け', 'ご' => 'こ',
+        'ざ' => 'さ', 'ぜ' => 'せ', 'ぞ' => 'そ',
+        'だ' => 'た', 'で' => 'て', 'ど' => 'と',
+        'し' | 'じ' | 'ち' | 'ぢ' => 'ち',
+        'す' | 'ず' | 'つ' | 'づ' => 'つ',
+        'ば' | 'ぱ' => 'は', 'び' | 'ぴ' => 'ひ', 'ぶ' | 'ぷ' => 'ふ', 'べ' | 'ぺ' => 'へ', 'ぼ' | 'ぽ' => 'ほ',
+        'ゔ' => 'う',
+        _ => c,
+    }
+}
+
+fn is_rendaku_or_voicing(r1: &str, r2: &str) -> bool {
+    let mut c1 = r1.chars();
+    let mut c2 = r2.chars();
+    let mut diff_pair = None;
+    loop {
+        match (c1.next(), c2.next()) {
+            (Some(a), Some(b)) => {
+                if a != b {
+                    if diff_pair.is_some() {
+                        return false;
+                    }
+                    diff_pair = Some((a, b));
+                }
+            }
+            (None, None) => break,
+            _ => return false,
+        }
+    }
+    diff_pair.is_some_and(|(a, b)| unvoiced_kana_class(a) == unvoiced_kana_class(b))
+}
+
+fn is_prefix_truncation(r1: &str, r2: &str) -> bool {
+    r1.starts_with(r2) || r2.starts_with(r1)
+}
+
+/// Removes or demotes cross-reading traps where a minor/archaic reading maps to a high-frequency kanji
+/// surface whose primary Mozc reading is different and much cheaper (e.g. `うまさ -> 甘さ` vs `あまさ`,
+/// `たがい -> 違い` vs `ちがい`, `きしょ -> 気色` vs `けしき`, `ふひょう -> 歩兵` vs `ほへい`).
+///
+/// Unconditional character LMs score `P(surface)` without knowing the input reading, so these entries
+/// hijack legitimate candidates. Rendaku/voicing pairs, prefix truncations, bound suffix fragments
+/// (`cost < 1000`), sole non-kana candidates (e.g. `まあじゃん -> 麻雀`), and verb/adj stems ending
+/// in `っ/な/じ/し` (demoted rather than dropped) are preserved.
+fn filter_cross_reading_traps(mozc: &mut Lists, sudachi: &mut Lists) {
+    let mut surf_best_mozc: FxHashMap<String, (i32, String)> = FxHashMap::default();
+    for (reading, list) in mozc.iter() {
+        for (surface, cost) in list {
+            if *cost >= CROSS_READING_MIN_MAIN_COST {
+                match surf_best_mozc.get_mut(surface) {
+                    Some(best) if *cost < best.0 => {
+                        best.0 = *cost;
+                        best.1 = reading.clone();
+                    }
+                    None => {
+                        surf_best_mozc.insert(surface.clone(), (*cost, reading.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut all_readings: Vec<String> = mozc.keys().cloned().collect();
+    all_readings.extend(sudachi.keys().filter(|r| !mozc.contains_key(*r)).cloned());
+
+    for reading in all_readings {
+        if reading.chars().count() < 2 {
+            continue;
+        }
+        let has_mozc = mozc.get(&reading).is_some_and(|l| !l.is_empty());
+        let mut non_kana: FxHashSet<String> = FxHashSet::default();
+        if let Some(list) = mozc.get(&reading) {
+            for (s, _) in list {
+                if !is_pure_kana(s) {
+                    non_kana.insert(s.clone());
+                }
+            }
+        }
+        if let Some(list) = sudachi.get(&reading) {
+            for (s, _) in list {
+                if !is_pure_kana(s) {
+                    non_kana.insert(s.clone());
+                }
+            }
+        }
+
+        let is_trap = |surface: &str, cost: i32, is_mozc: bool| -> bool {
+            if surface.chars().count() < 2 || !has_cjk_kanji(surface) {
+                return false;
+            }
+            let Some((bc, br)) = surf_best_mozc.get(surface) else {
+                return false;
+            };
+            if br == &reading || is_rendaku_or_voicing(&reading, br) || is_prefix_truncation(&reading, br) {
+                return false;
+            }
+            let gap = cost.saturating_sub(*bc);
+            let th = if is_mozc { CROSS_READING_GAP_MOZC } else { CROSS_READING_GAP_SUDACHI };
+            if gap < th {
+                return false;
+            }
+            let other_non_kana = non_kana.len().saturating_sub(usize::from(non_kana.contains(surface)));
+            if is_mozc {
+                other_non_kana > 0
+            } else {
+                has_mozc || other_non_kana > 0
+            }
+        };
+
+        if let Some(list) = mozc.get_mut(&reading) {
+            let mut kept = Vec::with_capacity(list.len());
+            let mut demoted = Vec::new();
+            for (surface, cost) in list.drain(..) {
+                if is_trap(&surface, cost, true) {
+                    if surface.chars().last().is_some_and(|c| matches!(c, 'っ' | 'な' | 'じ' | 'し')) {
+                        demoted.push((surface, (cost + 5000).max(CROSS_READING_DEMOTE_COST)));
+                    }
+                } else {
+                    kept.push((surface, cost));
+                }
+            }
+            demoted.sort_by_key(|(_, c)| *c);
+            kept.extend(demoted);
+            *list = kept;
+        }
+
+        if let Some(list) = sudachi.get_mut(&reading) {
+            list.retain(|(surface, cost)| !is_trap(surface, *cost, false));
+        }
+    }
 }
 
 /// Per reading, the `top_n` cheapest surfaces (cheapest cost per surface; ties keep the first-seen order). With
@@ -941,5 +1091,44 @@ mod tests {
         assert!(!is_sudachi_single_kanji_zero_cost_trap("しおきじん", "仕置人", 0, &mozc));
         assert!(!is_sudachi_single_kanji_zero_cost_trap("あい", "哀", 0, &mozc));
         assert!(!is_sudachi_single_kanji_zero_cost_trap("あける", "暁", 0, &mozc));
+    }
+
+    #[test]
+    fn filters_cross_reading_traps_safely() {
+        let mut mozc = lists(&[
+            ("あまさ", &[("甘さ", 2393)]),
+            ("うまさ", &[("うまさ", 3887), ("美味さ", 4216), ("甘さ", 5064)]),
+            ("ちがい", &[("違い", 1107)]),
+            ("たがい", &[("違い", 3043), ("互い", 4949)]),
+            ("けしき", &[("気色", 6978)]),
+            ("きしょ", &[("きしょ", 2456)]),
+            ("つけ", &[("付け", 1688)]),
+            ("づけ", &[("付け", 58)]),
+            ("ものがたり", &[("物語", 3451)]),
+            ("ものがた", &[("物語", 13343), ("物がた", 9000)]),
+            ("まーじゃん", &[("麻雀", 4757)]),
+            ("まあじゃん", &[("麻雀", 15264)]),
+            ("はいっ", &[("入っ", 1800)]),
+            ("いっ", &[("行っ", 2000), ("入っ", 5315)]),
+        ]);
+        let mut sudachi = lists(&[
+            ("きしょ", &[("気色", 11310)]),
+            ("たがい", &[("他害", 7403)]),
+        ]);
+        filter_cross_reading_traps(&mut mozc, &mut sudachi);
+
+        // True cross-reading traps removed
+        assert!(!mozc["うまさ"].iter().any(|(s, _)| s == "甘さ"));
+        assert!(mozc["うまさ"].iter().any(|(s, _)| s == "美味さ"));
+        assert!(!mozc["たがい"].iter().any(|(s, _)| s == "違い"));
+        assert!(mozc["たがい"].iter().any(|(s, _)| s == "互い"));
+        assert!(!sudachi["きしょ"].iter().any(|(s, _)| s == "気色"));
+        assert!(sudachi["たがい"].iter().any(|(s, _)| s == "他害"));
+
+        // Safe guards preserved: rendaku/suffix (<1000), prefix truncation, sole gikun, verb stem demoted
+        assert!(mozc["つけ"].iter().any(|(s, _)| s == "付け"));
+        assert!(mozc["ものがた"].iter().any(|(s, _)| s == "物語"));
+        assert!(mozc["まあじゃん"].iter().any(|(s, _)| s == "麻雀"));
+        assert!(mozc["いっ"].iter().any(|(s, c)| s == "入っ" && *c >= CROSS_READING_DEMOTE_COST));
     }
 }

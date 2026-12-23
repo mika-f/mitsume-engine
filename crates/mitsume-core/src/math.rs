@@ -1,10 +1,10 @@
 //! Fast cross-platform dense linear-algebra & transcendental helpers for CRF transition tables.
 //!
-//! - macOS: Apple Accelerate AMX `cblas_sgemm` + vForce `vvexpf`.
+//! - macOS and iOS: Apple Accelerate AMX `cblas_sgemm` + vForce `vvexpf`.
 //! - x86_64 (Linux/Windows): runtime-dispatched AVX2+FMA 4x4 register-tiled SGEMM + 8-wide branchless `expf(x <= 0)`.
-//! - ARM64 / other non-macOS: cache-friendly blocked dot-product SGEMM + degree-5 minimax `expf(x <= 0)`.
+//! - ARM64 / other non-Apple: cache-friendly blocked dot-product SGEMM + degree-5 minimax `expf(x <= 0)`.
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[link(name = "Accelerate", kind = "framework")]
 extern "C" {
     fn cblas_sgemm(
@@ -19,11 +19,11 @@ extern "C" {
     fn vvexpf(out: *mut f32, inp: *const f32, n: *const i32);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const CBLAS_ROW_MAJOR: i32 = 101;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const CBLAS_NO_TRANS: i32 = 111;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const CBLAS_TRANS: i32 = 112;
 
 /// Compute row-major `out[m, n] = scale * a[m, k] @ b[n, k]^T`.
@@ -33,7 +33,7 @@ pub(crate) fn sgemm_nt_scale(m: usize, n: usize, k: usize, scale: f32, a: &[f32]
     if m == 0 || n == 0 || k == 0 {
         return;
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         unsafe {
             cblas_sgemm(
@@ -48,14 +48,14 @@ pub(crate) fn sgemm_nt_scale(m: usize, n: usize, k: usize, scale: f32, a: &[f32]
         }
         return;
     }
-    #[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+    #[cfg(all(not(target_vendor = "apple"), target_arch = "x86_64"))]
     {
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
             unsafe { sgemm_nt_avx2(m, n, k, scale, a.as_ptr(), b.as_ptr(), out.as_mut_ptr()) };
             return;
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     sgemm_nt_fallback(m, n, k, scale, a, b, out);
 }
 
@@ -65,26 +65,26 @@ pub(crate) fn exp_neg_inplace(vals: &mut [f32]) {
     if vals.is_empty() {
         return;
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         let len = vals.len() as i32;
         unsafe { vvexpf(vals.as_mut_ptr(), vals.as_ptr(), &len) };
         return;
     }
-    #[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+    #[cfg(all(not(target_vendor = "apple"), target_arch = "x86_64"))]
     {
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
             unsafe { exp_neg_inplace_avx2(vals.as_mut_ptr(), vals.len()) };
             return;
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     for v in vals.iter_mut() {
         *v = fast_exp_neg_scalar(*v);
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 #[inline(always)]
 fn fast_exp_neg_scalar(x: f32) -> f32 {
     if x < -88.0 {
@@ -101,7 +101,7 @@ fn fast_exp_neg_scalar(x: f32) -> f32 {
     p * scale
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 fn sgemm_nt_fallback(m: usize, n: usize, k: usize, scale: f32, a: &[f32], b: &[f32], out: &mut [f32]) {
     for i in 0..m {
         let ar = &a[i * k..(i + 1) * k];
@@ -138,7 +138,7 @@ fn sgemm_nt_fallback(m: usize, n: usize, k: usize, scale: f32, a: &[f32], b: &[f
     }
 }
 
-#[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+#[cfg(all(not(target_vendor = "apple"), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
     use std::arch::x86_64::*;
@@ -152,7 +152,7 @@ unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
     _mm_cvtss_f32(s)
 }
 
-#[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+#[cfg(all(not(target_vendor = "apple"), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn sgemm_nt_avx2(m: usize, n: usize, k: usize, scale: f32, a: *const f32, b: *const f32, out: *mut f32) {
     use std::arch::x86_64::*;
@@ -270,7 +270,7 @@ unsafe fn sgemm_nt_avx2(m: usize, n: usize, k: usize, scale: f32, a: *const f32,
     }
 }
 
-#[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+#[cfg(all(not(target_vendor = "apple"), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn exp_neg_inplace_avx2(ptr: *mut f32, len: usize) {
     use std::arch::x86_64::*;

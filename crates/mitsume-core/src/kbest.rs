@@ -217,7 +217,7 @@ struct Transitions {
 
 impl Transitions {
     /// Pairs from which the transitions are computed on several threads.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     const PARALLEL_PAIRS: usize = 16_384;
     const THREADS: usize = 4;
 
@@ -263,9 +263,9 @@ impl Transitions {
                 }
             }
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let parallel_threshold = usize::MAX; // AMX cblas_sgemm on 1 thread beats pthread spawn overhead
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         let parallel_threshold = Self::PARALLEL_PAIRS;
         // On Linux, even asking for the cgroup CPU quota can require file I/O.
         let threads = if total < parallel_threshold {

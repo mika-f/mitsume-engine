@@ -18,6 +18,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MITSUME_GGML_METAL");
     println!("cargo:rerun-if-env-changed=MITSUME_GGML_CUDA");
     println!("cargo:rerun-if-env-changed=MITSUME_GGML_VULKAN");
+    println!("cargo:rerun-if-env-changed=IPHONEOS_DEPLOYMENT_TARGET");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let enable_metal = env::var("CARGO_FEATURE_METAL").is_ok()
@@ -37,6 +38,16 @@ fn main() {
         .arg(format!("-DMITSUME_GGML_METAL={}", if enable_metal { "ON" } else { "OFF" }))
         .arg(format!("-DMITSUME_GGML_CUDA={}", if enable_cuda { "ON" } else { "OFF" }))
         .arg(format!("-DMITSUME_GGML_VULKAN={}", if enable_vulkan { "ON" } else { "OFF" }));
+    if target_os == "ios" {
+        // Swift packages and Xcode set the deployment target; 26.0 without one (see CMakeLists.txt).
+        let simulator = env::var("CARGO_CFG_TARGET_ABI").as_deref() == Ok("sim");
+        let version = env::var("IPHONEOS_DEPLOYMENT_TARGET").unwrap_or_else(|_| "26.0".into());
+        cfg.arg("-DCMAKE_SYSTEM_NAME=iOS")
+            .arg("-DCMAKE_SYSTEM_PROCESSOR=arm64")
+            .arg("-DCMAKE_OSX_ARCHITECTURES=arm64")
+            .arg(format!("-DCMAKE_OSX_SYSROOT={}", if simulator { "iphonesimulator" } else { "iphoneos" }))
+            .arg(format!("-DCMAKE_OSX_DEPLOYMENT_TARGET={version}"));
+    }
     if Command::new("ninja").arg("--version").output().is_ok() {
         cfg.arg("-G").arg("Ninja");
     }
@@ -117,7 +128,7 @@ fn main() {
         }
     }
 
-    if target_os == "macos" {
+    if target_os == "macos" || target_os == "ios" {
         println!("cargo:rustc-link-lib=c++");
         println!("cargo:rustc-link-lib=framework=Accelerate");
         println!("cargo:rustc-link-lib=framework=Foundation");

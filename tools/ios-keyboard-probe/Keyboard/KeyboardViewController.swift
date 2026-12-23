@@ -40,7 +40,6 @@ final class KeyboardViewController: UIInputViewController {
     private func run(quant: Int32) {
         guard !running else { return }
         running = true
-        output.text += quant == 3 ? "== FP16\n" : "== Q8\n"
         queue.async { [weak self, bench] in
             bench.run(quant: quant) { line in DispatchQueue.main.async { self?.output.text += line + "\n" } }
             DispatchQueue.main.async { self?.running = false }

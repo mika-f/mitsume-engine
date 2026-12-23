@@ -4,8 +4,21 @@ import Foundation
 /// in the defaults, so that the next launch can tell where the system killed the extension.
 final class Bench {
     private static let stageKey = "stage"
+    private static let resultsKey = "results"
     private var runtime: OpaquePointer?
     let previous = UserDefaults.standard.string(forKey: Bench.stageKey) ?? "none"
+
+    // The system may show a new keyboard in the same process: without this, each would leave its engine behind.
+    deinit {
+        if let runtime { mitsume_ggml_close(runtime) }
+    }
+
+    /// Everything reported so far, so that it can be read from the Mac (see README.md).
+    private func save(_ text: String) {
+        let results = UserDefaults.standard.stringArray(forKey: Self.resultsKey) ?? []
+        UserDefaults.standard.set(results + ["\(Date.now.formatted(.iso8601)) pid \(getpid()) \(text)"], forKey: Self.resultsKey)
+        CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
+    }
 
     func stage(_ name: String) {
         UserDefaults.standard.set("\(name) at \(Memory.line)", forKey: Self.stageKey)
@@ -17,8 +30,10 @@ final class Bench {
     func run(quant: Int32, report: @escaping (String) -> Void) {
         func say(_ text: String) {
             NSLog("PROBE %@", text)
+            save(text)
             report(text)
         }
+        say(quant == 3 ? "== FP16" : "== Q8")
         guard let model = Bundle.main.url(forResource: "model", withExtension: nil),
               let table = Bundle.main.url(forResource: "nano_live", withExtension: "tsv"),
               let rows = try? String(contentsOf: table, encoding: .utf8) else { return say("no model in the bundle") }

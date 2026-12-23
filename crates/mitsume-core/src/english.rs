@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
+use memmap2::Mmap;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::dictionary::Dictionary;
@@ -28,7 +29,7 @@ fn is_latin(c: char) -> bool {
 }
 
 /// A character n-gram model (add-k, the longest seen context) over lower-case letter strings: `LetterModel` in
-/// english.py.
+/// english.py. This one counts, to build the data file; `PackedModel` scores.
 pub struct LetterModel {
     bounds: bool,
     counts: FxHashMap<String, f64>,
@@ -68,7 +69,9 @@ impl LetterModel {
         model
     }
 
-    pub fn logp(&self, word: &str) -> f64 {
+    /// The score `PackedModel::logp` must give.
+    #[cfg(test)]
+    fn logp(&self, word: &str) -> f64 {
         let text = self.text(word);
         let mut total = 0.0;
         for i in (if self.bounds { Self::N - 1 } else { 0 })..text.len() {
@@ -90,18 +93,107 @@ impl LetterModel {
     }
 }
 
-struct Word {
-    count: u64,
-    surfaces: Vec<String>,
+/// The weights of n-grams of at most `LetterModel::N` characters. An ASCII one is its bytes in a u32, looked up by
+/// binary search: 12 bytes each, where a hash map of strings takes about 80.
+#[derive(Default)]
+struct Grams {
+    keys: Vec<u32>,
+    values: Vec<f64>,
+    /// Those that do not fit in a key.
+    others: FxHashMap<String, f64>,
+}
+
+impl Grams {
+    /// The key of `gram`: its bytes, zero-padded (no gram holds a NUL).
+    fn key(gram: impl Iterator<Item = char>) -> Option<u32> {
+        let mut key = [0u8; 4];
+        for (i, c) in gram.enumerate() {
+            if i == key.len() || !c.is_ascii() || c == '\0' {
+                return None;
+            }
+            key[i] = c as u8;
+        }
+        Some(u32::from_be_bytes(key))
+    }
+
+    /// From the file's rows; the last one of a gram counts.
+    fn new(mut rows: Vec<(u32, f64)>, others: FxHashMap<String, f64>) -> Grams {
+        rows.sort_by_key(|row| row.0);
+        let mut grams = Grams { keys: Vec::with_capacity(rows.len()), values: Vec::with_capacity(rows.len()), others };
+        for (key, value) in rows {
+            if grams.keys.last() == Some(&key) {
+                *grams.values.last_mut().unwrap() = value;
+            } else {
+                grams.keys.push(key);
+                grams.values.push(value);
+            }
+        }
+        grams
+    }
+
+    fn get(&self, gram: &[char]) -> f64 {
+        match Self::key(gram.iter().copied()) {
+            Some(key) => self.keys.binary_search(&key).map_or(0.0, |i| self.values[i]),
+            None => self.others.get(&gram.iter().collect::<String>()).copied().unwrap_or(0.0),
+        }
+    }
+}
+
+/// A `LetterModel` read from the data file.
+struct PackedModel {
+    bounds: bool,
+    counts: Grams,
+    context: Grams,
+}
+
+impl PackedModel {
+    fn logp(&self, word: &str) -> f64 {
+        let first = if self.bounds { LetterModel::N - 1 } else { 0 };
+        let mut text = vec!['^'; first];
+        text.extend(word.chars());
+        if self.bounds {
+            text.push('$');
+        }
+        let mut total = 0.0;
+        for i in first..text.len() {
+            for order in (1..=LetterModel::N.min(i + 1)).rev() {
+                let seen = self.context.get(&text[i + 1 - order..i]);
+                if seen > 0.0 || order == 1 {
+                    let count = self.counts.get(&text[i + 1 - order..=i]);
+                    total += ((count + LetterModel::K) / (seen + LetterModel::K * LetterModel::VOCAB)).ln();
+                    break;
+                }
+            }
+        }
+        total
+    }
+}
+
+/// The data file's text: mapped, so that its pages are the system's to drop, or held in memory.
+enum Text {
+    Mapped(Mmap),
+    Owned(String),
+}
+
+impl Text {
+    fn as_str(&self) -> &str {
+        match self {
+            // SAFETY: `EnglishLexicon::open` checked it; the file is only ever replaced, never written in place.
+            Text::Mapped(map) => unsafe { std::str::from_utf8_unchecked(map) },
+            Text::Owned(text) => text,
+        }
+    }
 }
 
 /// The English words (by their lower-case spelling) and the letter models of English and of Japanese romaji.
 pub struct EnglishLexicon {
-    words: FxHashMap<String, Word>,
+    text: Text,
+    /// Where each word's line starts in `text`, in the order of the words' bytes. The lines are read when looked up.
+    words: Vec<u32>,
     max_len: usize,
     ascii: bool,
-    en: LetterModel,
-    ja: LetterModel,
+    en: PackedModel,
+    ja: PackedModel,
 }
 
 /// Clean kana with a Mozc reading at most this cheap is a Japanese word (Mozc also lists rare readings such as
@@ -186,56 +278,81 @@ impl EnglishLexicon {
     }
 
     pub fn open(path: &Path) -> Result<EnglishLexicon> {
-        let text = std::fs::read_to_string(path).map_err(|source| Error::Io { path: path.into(), source })?;
-        Self::parse(&text, path)
+        let io = |source| Error::Io { path: path.into(), source };
+        let file = std::fs::File::open(path).map_err(io)?;
+        // SAFETY: the mapping is read-only; the file is only ever replaced, never written in place.
+        let map = unsafe { Mmap::map(&file) }.map_err(io)?;
+        std::str::from_utf8(&map).map_err(|e| io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+        Self::index(Text::Mapped(map), path)
     }
 
     /// The same from the file's text (`path` names it in errors).
     pub fn parse(text: &str, path: &Path) -> Result<EnglishLexicon> {
+        Self::index(Text::Owned(text.to_string()), path)
+    }
+
+    fn index(source: Text, path: &Path) -> Result<EnglishLexicon> {
+        /// A model being read: its bounds, and for "grams" and "contexts" the packed rows and the others.
+        type Rows = (Vec<(u32, f64)>, FxHashMap<String, f64>);
         let bad = |message: &str| Error::format(path, message);
+        let text = source.as_str();
+        if u32::try_from(text.len()).is_err() {
+            return Err(bad("over 4 GiB"));
+        }
         let mut lines = text.lines();
         if lines.next() != Some(FORMAT) {
             return Err(bad("not an English word file of this version"));
         }
-        let mut words = FxHashMap::default();
-        let mut models: FxHashMap<String, LetterModel> = FxHashMap::default();
-        let mut section: Option<(String, String)> = None; // (model, table) or ("", "words")
+        let mut words: Vec<u32> = Vec::new();
+        let mut models: FxHashMap<&str, (bool, [Rows; 2])> = FxHashMap::default();
+        let mut section: Option<(&str, &str)> = None; // (model, table) or ("", "words")
         for line in lines {
             if let Some(header) = line.strip_prefix('#') {
                 let parts: Vec<&str> = header.split(' ').collect();
                 section = match parts.as_slice() {
-                    ["words"] => Some((String::new(), "words".into())),
+                    ["words"] => Some(("", "words")),
                     [name, table, bounds] => {
-                        models.entry(name.to_string()).or_insert_with(|| LetterModel {
-                            bounds: *bounds == "1", counts: FxHashMap::default(), context: FxHashMap::default(),
-                        });
-                        Some((name.to_string(), table.to_string()))
+                        models.entry(name).or_insert_with(|| (*bounds == "1", Default::default()));
+                        Some((name, table))
                     }
                     _ => return Err(bad("unknown section")),
                 };
                 continue;
             }
-            let fields: Vec<&str> = line.split('\t').collect();
-            match &section {
-                Some((_, table)) if table == "words" => {
-                    let [key, count, surfaces @ ..] = fields.as_slice() else { return Err(bad("bad word line")) };
-                    let count = count.parse().map_err(|_| bad("bad count"))?;
-                    words.insert(key.to_string(), Word { count, surfaces: surfaces.iter().map(|s| s.to_string()).collect() });
+            match section {
+                Some((_, "words")) => {
+                    let mut fields = line.split('\t');
+                    let (Some(_), Some(count)) = (fields.next(), fields.next()) else { return Err(bad("bad word line")) };
+                    count.parse::<u64>().map_err(|_| bad("bad count"))?;
+                    words.push((line.as_ptr() as usize - text.as_ptr() as usize) as u32);
                 }
                 Some((name, table)) => {
-                    let [gram, value] = fields.as_slice() else { return Err(bad("bad gram line")) };
+                    let Some((gram, value)) = line.split_once('\t') else { return Err(bad("bad gram line")) };
                     let value: f64 = value.parse().map_err(|_| bad("bad gram count"))?;
-                    let model = models.get_mut(name).unwrap();
-                    let map = if table == "grams" { &mut model.counts } else { &mut model.context };
-                    map.insert(gram.to_string(), value);
+                    let (rows, others) = &mut models.get_mut(name).unwrap().1[usize::from(table != "grams")];
+                    match Grams::key(gram.chars()) {
+                        Some(key) => rows.push((key, value)),
+                        None => _ = others.insert(gram.to_string(), value),
+                    }
                 }
                 None => return Err(bad("data before a section")),
             }
         }
-        let (Some(en), Some(ja)) = (models.remove("en"), models.remove("ja")) else { return Err(bad("missing models")) };
-        let max_len = words.keys().map(|k| k.chars().count()).max().unwrap_or(0);
-        let ascii = words.keys().all(|k| k.is_ascii());
-        Ok(EnglishLexicon { words, max_len, ascii, en, ja })
+        let mut model = |name: &str| {
+            let (bounds, [counts, context]) = models.remove(name).ok_or_else(|| bad("missing models"))?;
+            Ok(PackedModel { bounds, counts: Grams::new(counts.0, counts.1), context: Grams::new(context.0, context.1) })
+        };
+        let (en, ja) = (model("en")?, model("ja")?);
+        words.sort_by_cached_key(|&at| word_line(text, at).0); // stable: of a repeated word, the last line counts
+        let repeated: Vec<bool> = words.iter().enumerate()
+            .map(|(i, &at)| words.get(i + 1).is_some_and(|&next| word_line(text, next).0 == word_line(text, at).0))
+            .collect();
+        let mut repeated = repeated.into_iter();
+        words.retain(|_| !repeated.next().unwrap());
+        words.shrink_to_fit();
+        let max_len = words.iter().map(|&at| word_line(text, at).0.chars().count()).max().unwrap_or(0);
+        let ascii = words.iter().all(|&at| word_line(text, at).0.is_ascii());
+        Ok(EnglishLexicon { text: source, words, max_len, ascii, en, ja })
     }
 
     /// The longest listed spelling, in characters.
@@ -258,14 +375,23 @@ impl EnglishLexicon {
     }
 
     /// A listed word's total count and casings, by its lower-case spelling.
-    pub fn entry(&self, key: &str) -> Option<(u64, &[String])> {
-        self.words.get(key).map(|w| (w.count, w.surfaces.as_slice()))
+    pub fn entry(&self, key: &str) -> Option<(u64, Vec<&str>)> {
+        let text = self.text.as_str();
+        let i = self.words.binary_search_by_key(&key, |&at| word_line(text, at).0).ok()?;
+        let mut fields = word_line(text, self.words[i]).1.split('\t');
+        let count = fields.next()?.parse().ok()?;
+        Some((count, fields.collect()))
     }
 
     /// How much more `keys` look like an English word than like Japanese romaji (log ratio per key).
     pub fn typed_score(&self, keys: &str) -> f64 {
         (self.en.logp(keys) - self.ja.logp(keys)) / keys.chars().count() as f64
     }
+}
+
+/// The word on the line of `text` that starts at `at`, and the rest of the line.
+fn word_line(text: &str, at: u32) -> (&str, &str) {
+    text[at as usize..].lines().next().and_then(|line| line.split_once('\t')).unwrap_or_default()
 }
 
 /// Python's str.capitalize: the first character upper case, the rest lower case.
@@ -457,17 +583,17 @@ pub fn special_edges_with_table(keys: &[char], chunks: &[Chunk], dictionary: &Di
     type Found = (usize, usize, String, Kind, Option<u32>);
     let lookup = |key: &str| -> Option<(u64, bool, Surfaces)> {
         let user = overlay.and_then(|o| o.words.get(key));
-        let listed = english.words.get(key);
+        let listed = english.entry(key);
         if user.is_none() && listed.is_none() {
             return None;
         }
         let mut surfaces: Surfaces = user.into_iter().flatten().map(|(s, e)| (s.clone(), Some(*e))).collect();
-        for s in listed.into_iter().flat_map(|w| &w.surfaces) {
+        let count = if user.is_some() { u64::MAX } else { listed.as_ref().unwrap().0 };
+        for s in listed.into_iter().flat_map(|(_, listed)| listed) {
             if !surfaces.iter().any(|(t, _)| t == s) {
-                surfaces.push((s.clone(), None));
+                surfaces.push((s.to_string(), None));
             }
         }
-        let count = if user.is_some() { u64::MAX } else { listed.unwrap().count };
         Some((count, user.is_some(), surfaces))
     };
     let max_len = english.max_len.max(overlay.map_or(0, |o| o.max_len));
@@ -658,6 +784,56 @@ mod tests {
     fn capitalizes_as_python_does() {
         assert_eq!(capitalize("github"), "Github");
         assert_eq!(capitalize("gITHub"), "Github");
+    }
+
+    fn rows(name: &str, model: &LetterModel) -> String {
+        let mut out = String::new();
+        for (section, table) in [("grams", &model.counts), ("contexts", &model.context)] {
+            out += &format!("#{name} {section} {}\n", model.bounds as u8);
+            out.extend(table.iter().map(|(gram, value)| format!("{gram}\t{value}\n")));
+        }
+        out
+    }
+
+    #[test]
+    fn scores_as_the_counted_models_do() {
+        let en = LetterModel::build([("github", 3.0), ("the", 9.5), ("naïve", 1.0)], true);
+        let ja = LetterModel::build([("kyou", 1.0), ("ra-menn", 1.0)], false);
+        let text = format!("{FORMAT}\n#words\nthe\t9\tthe\n{}{}", rows("en", &en), rows("ja", &ja));
+        let lexicon = EnglishLexicon::parse(&text, Path::new("test")).unwrap();
+        for keys in ["github", "the", "naïve", "kyou", "ra-menn", "x", "gitkyou", "日本"] {
+            let expected = (en.logp(keys) - ja.logp(keys)) / keys.chars().count() as f64;
+            assert_eq!(lexicon.typed_score(keys), expected, "{keys}");
+        }
+    }
+
+    #[test]
+    fn finds_words_in_any_order_and_the_last_of_a_repeated_one() {
+        let models = "#en grams 1\n#en contexts 1\n#ja grams 0\n#ja contexts 0\n";
+        let text = format!("{FORMAT}\n#words\nzoo\t5\tzoo\nab\t1\tab\nios\t7\tiOS\tIOS\nab\t2\tAB\nabc\t3\n{models}");
+        let dir = std::env::temp_dir().join(format!("mitsume-english-{}", std::process::id()));
+        std::fs::write(&dir, &text).unwrap();
+        let opened = EnglishLexicon::open(&dir).unwrap();
+        std::fs::remove_file(&dir).unwrap();
+        for lexicon in [EnglishLexicon::parse(&text, Path::new("test")).unwrap(), opened] {
+            assert_eq!(lexicon.len(), 4);
+            assert_eq!(lexicon.max_len(), 3);
+            assert_eq!(lexicon.entry("ios"), Some((7, vec!["iOS", "IOS"])));
+            assert_eq!(lexicon.entry("ab"), Some((2, vec!["AB"])));
+            assert_eq!(lexicon.entry("abc"), Some((3, vec![])));
+            assert_eq!(lexicon.entry("zoo"), Some((5, vec!["zoo"])));
+            assert_eq!(lexicon.entry("a"), None);
+        }
+    }
+
+    #[test]
+    fn rejects_damaged_files() {
+        let models = "#en grams 1\n#en contexts 1\n#ja grams 0\n#ja contexts 0\n";
+        for text in ["", "other\n", &format!("{FORMAT}\nab\t1\n"), &format!("{FORMAT}\n#words\nab\n{models}"),
+                     &format!("{FORMAT}\n#words\nab\tx\n{models}"), &format!("{FORMAT}\n#words\nab\t1\n"),
+                     &format!("{FORMAT}\n{models}a\tx\n")] {
+            assert!(EnglishLexicon::parse(text, Path::new("test")).is_err(), "{text:?}");
+        }
     }
 
     #[test]

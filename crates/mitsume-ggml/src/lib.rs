@@ -955,8 +955,13 @@ impl GgmlRuntime {
     }
 
     pub fn clear_cache(&mut self) {
-        self.lm_cache.clear();
         self.prefix_window.clear();
+        self.clear_lm_cache();
+    }
+
+    /// Forgets what the language model has cached, on both sides. The live window stays: it holds text.
+    fn clear_lm_cache(&mut self) {
+        self.lm_cache.clear();
         match &mut self.lm {
             LmHolder::None => {}
             LmHolder::Shared(m, _) => m.clear_cache(),
@@ -1055,16 +1060,14 @@ impl GgmlRuntime {
             finalist_gap: self.opts.finalist_gap,
             max_finalists: 5,
         };
-        let out = run_three_tier(
-            &self.engine,
-            &mut conv,
-            context,
-            limit,
-            tt_cfg,
-            &mut self.lm_cache,
-            &mut self.lm,
-        )
-        .map_err(|e| e.to_string())?;
+        let mut out = run_three_tier(&self.engine, &mut conv, context, limit, tt_cfg, &mut self.lm_cache, &mut self.lm);
+        if out.is_err() {
+            // The plan may have been out of step with what the model has cached: once more, with nothing cached.
+            self.clear_lm_cache();
+            conv = self.engine.open(context, reading, limit).map_err(|e| e.to_string())?;
+            out = run_three_tier(&self.engine, &mut conv, context, limit, tt_cfg, &mut self.lm_cache, &mut self.lm);
+        }
+        let out = out.map_err(|e| e.to_string())?;
 
         self.last_timing = RuntimeTiming {
             pruner: pruner_dur,
@@ -1123,6 +1126,127 @@ mod tests {
         let root = std::env::var_os("MITSUME_TEST_MODELS_DIR")?;
         let dir = PathBuf::from(root).join(name);
         dir.join("model.safetensors").exists().then_some(dir)
+    }
+
+    /// The language model of `MITSUME_NANO_MODEL`, with the kernels for SME2 or without them.
+    fn nano(sme2: bool) -> Option<(GgmlCharLM, Vocab)> {
+        let dir = PathBuf::from(std::env::var_os("MITSUME_NANO_MODEL")?);
+        let text = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        let cfg: ModelConfig = serde_json::from_str(&text("config.json")).unwrap();
+        let chars: Vec<String> = serde_json::from_str(&text("vocab.json")).unwrap();
+        let st = SafetensorsFile::open(&dir.join("model.safetensors")).unwrap();
+        let shared = cfg.lm.as_ref().unwrap().shared.as_ref().unwrap();
+        static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: only the tests that hold the lock read or write it.
+        unsafe { std::env::set_var("MITSUME_GGML_NO_SME2", if sme2 { "0" } else { "1" }) };
+        let out = (chars.len() + 5) as i32;
+        let lm = GgmlCharLM::from_bundle(shared, "lm.shared.", &st, out, QuantMode::Q8_0, DeviceMode::Cpu, 0).unwrap();
+        Some((lm, Vocab::load(&dir.join("vocab.json")).unwrap()))
+    }
+
+    fn edge(start: usize, end: usize, surface: &str, attn_marginal: f32) -> mitsume_core::DagEdgeView {
+        mitsume_core::DagEdgeView { lattice_start: start, lattice_end: end, surface: surface.into(), attn_marginal }
+    }
+
+    fn plan(lm: &GgmlCharLM, vocab: &Vocab, ctx: &str, edges: &[mitsume_core::DagEdgeView], len: usize, cache: &mut ForwardDagCache) -> ForwardDagPlan {
+        let positions = mitsume_core::expected_positions(edges, len);
+        ForwardDagPlan::build(vocab, ctx, lm.max_context, edges, len, &positions, cache)
+    }
+
+    fn assert_close(got: &[f32], want: &[f32]) {
+        assert_eq!(got.len(), want.len());
+        let worst = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 1e-2, "off by {worst}: {got:?} instead of {want:?}");
+    }
+
+    /// Deleting the last kana can leave exactly the first edges of the lattice before it. The plan then reuses all it
+    /// needs and has no mask, while the model has cached more than that.
+    #[test]
+    fn a_lattice_that_is_the_start_of_the_last_one_is_reused() {
+        for sme2 in [true, false] {
+            let Some((mut lm, vocab)) = nano(sme2) else { return };
+            let ctx = "昨日の夜、ラーメンを食べるには";
+            let long = [edge(0, 2, "橋", 0.4), edge(0, 2, "箸", 0.6), edge(2, 3, "が", 0.6), edge(2, 3, "蛾", 0.4)];
+            let mut cache = ForwardDagCache::default();
+            let first = plan(&lm, &vocab, ctx, &long, 3, &mut cache);
+            lm.eval_dag_fwd(&first).unwrap();
+            let short = plan(&lm, &vocab, ctx, &long[..2], 2, &mut cache);
+            assert_eq!((short.reuse_tokens, short.mask.len()), (short.dag_toks.len(), 0));
+            let reused = lm.eval_dag_fwd(&short).unwrap();
+            // Typing on from there again.
+            let again = plan(&lm, &vocab, ctx, &long, 3, &mut cache);
+            let after = lm.eval_dag_fwd(&again).unwrap();
+
+            let mut fresh = |edges: &[mitsume_core::DagEdgeView], len| {
+                lm.clear_cache();
+                let plan = plan(&lm, &vocab, ctx, edges, len, &mut ForwardDagCache::default());
+                lm.eval_dag_fwd(&plan).unwrap()
+            };
+            assert_close(&reused, &fresh(&long[..2], 2));
+            assert_close(&after, &fresh(&long, 3));
+        }
+    }
+
+    /// What the model has cached is lost behind the plan's back: the conversion goes on, whole.
+    #[test]
+    fn a_conversion_recovers_from_a_lost_cache() {
+        let Some(dir) = std::env::var_os("MITSUME_NANO_MODEL") else { return };
+        let options = RuntimeOptions { device: DeviceMode::Cpu, ..RuntimeOptions::default() };
+        let mut rt = GgmlRuntime::open(Path::new(&dir), options).unwrap();
+        let reading: Vec<char> = "あしたのかいぎはなんじからですかしりょうをおくっておいてくださいよろしくおねがいします".chars().collect();
+        let mut type_all = |lose: bool| {
+            rt.clear_cache();
+            let mut text = String::new();
+            for end in 1..=reading.len() {
+                let typed: String = reading[..end].iter().collect();
+                if lose {
+                    // The same reading once more plans to reuse everything.
+                    rt.convert_live("", &typed, 1).unwrap();
+                    let LmHolder::Shared(lm, _) = &mut rt.lm else { unreachable!() };
+                    lm.clear_cache();
+                }
+                text = rt.convert_live("", &typed, 1).unwrap()[0].text.clone();
+            }
+            text
+        };
+        let want = type_all(false);
+        assert!(want.contains("会議"), "{want}");
+        assert_eq!(type_all(true), want);
+    }
+
+    /// Two contexts of characters the model does not know are the same to it, but not to the plan.
+    #[test]
+    fn a_plan_for_another_context_with_the_same_ids_is_masked_right() {
+        for sme2 in [true, false] {
+            let Some((mut lm, vocab)) = nano(sme2) else { return };
+            let edges = [edge(0, 2, "橋", 0.4), edge(0, 2, "箸", 0.6), edge(2, 3, "が", 0.6), edge(2, 3, "蛾", 0.4)];
+            let mut cache = ForwardDagCache::default();
+            let first = plan(&lm, &vocab, "🦀", &edges, 3, &mut cache);
+            let want = lm.eval_dag_fwd(&first).unwrap();
+            let second = plan(&lm, &vocab, "🐙", &edges, 3, &mut cache);
+            assert_eq!(first.prefix_ids, second.prefix_ids);
+            assert_close(&lm.eval_dag_fwd(&second).unwrap(), &want);
+        }
+    }
+
+    /// A plan that assumes what the model no longer has cached is an error, not the end of the process.
+    #[test]
+    fn a_plan_out_of_step_with_the_cache_is_an_error() {
+        for sme2 in [true, false] {
+            let Some((mut lm, vocab)) = nano(sme2) else { return };
+            let edges = [edge(0, 2, "橋", 0.4), edge(0, 2, "箸", 0.6), edge(2, 3, "が", 0.6), edge(2, 3, "蛾", 0.4)];
+            let mut cache = ForwardDagCache::default();
+            let first = plan(&lm, &vocab, "前", &edges, 3, &mut cache);
+            lm.eval_dag_fwd(&first).unwrap();
+            lm.clear_cache();
+            let all = plan(&lm, &vocab, "前", &edges, 3, &mut cache);
+            assert!(lm.eval_dag_fwd(&all).is_err());
+            let tail = [edge(0, 2, "橋", 0.4), edge(0, 2, "箸", 0.6), edge(2, 3, "を", 0.6), edge(2, 3, "尾", 0.4)];
+            let part = plan(&lm, &vocab, "前", &tail, 3, &mut cache);
+            assert!(part.reuse_tokens >= 2 && part.reuse_tokens < part.dag_toks.len());
+            assert!(lm.eval_dag_fwd(&part).is_err());
+        }
     }
 
     #[test]

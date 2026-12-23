@@ -1021,7 +1021,7 @@ struct DirectSme2CharLM {
         const int32_t * prefix_ids, size_t prefix_len,
         const int32_t * dag_toks, const int32_t * dag_pos, size_t dag_len,
         size_t reuse_tokens,
-        const float * mask_f32, size_t /*mask_rows*/, size_t /*mask_cols*/,
+        const float * mask_f32, size_t mask_rows, size_t /*mask_cols*/,
         const int32_t * q_rows, const int32_t * q_toks, size_t n_queries,
         float * out_logprobs
     ) {
@@ -1030,8 +1030,10 @@ struct DirectSme2CharLM {
         const int32_t M = (int32_t)dag_len;
         const int32_t R = (int32_t)reuse_tokens;
         const int32_t D = cfg.d_model;
-        const bool prefix_hit = (cached_prefix_ids.size() == prefix_len &&
-                                 std::memcmp(cached_prefix_ids.data(), prefix_ids, prefix_len * sizeof(int32_t)) == 0);
+        const bool prefix_cached = (cached_prefix_ids.size() == prefix_len &&
+                                    std::memcmp(cached_prefix_ids.data(), prefix_ids, prefix_len * sizeof(int32_t)) == 0);
+        const DagReuse reuse = dag_reuse(prefix_cached, cached_dag_len, P, M, R, mask_rows);
+        if (reuse == DagReuse::OutOfStep) return -1;
 
         std::vector<int32_t> unique_rows, local_rows;
         if (n_queries > 0) {
@@ -1039,11 +1041,11 @@ struct DirectSme2CharLM {
         }
         const int32_t U = (int32_t)unique_rows.size();
 
-        if (!(prefix_hit && R == M && cached_dag_len == M)) {
+        if (reuse != DagReuse::All) {
             const float * b = norm_b.empty() ? nullptr : norm_b.data();
             dag_norm.resize((size_t)M * D);
-            if (prefix_hit) {
-                const int32_t reused = (R >= 2 && R < M && cached_dag_len >= R) ? R : 0;
+            if (reuse != DagReuse::None) {
+                const int32_t reused = reuse == DagReuse::Tail ? R : 0;
                 run_layers(dag_toks + reused, dag_pos + reused, M - reused, mask_f32, P + reused, true);
                 layernorm_rows(x_buf.data(), M - reused, D, norm_w.data(), b,
                                dag_norm.data() + (size_t)reused * D);

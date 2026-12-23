@@ -689,8 +689,10 @@ int32_t mg_charlm_eval_dag_forward(
     const int32_t hd = D / H;
     const int32_t L = lm->cfg.layers;
 
-    const bool prefix_hit = (lm->cached_prefix_ids.size() == prefix_len &&
-                             std::memcmp(lm->cached_prefix_ids.data(), prefix_ids, prefix_len * sizeof(int32_t)) == 0);
+    const bool prefix_cached = (lm->cached_prefix_ids.size() == prefix_len &&
+                                std::memcmp(lm->cached_prefix_ids.data(), prefix_ids, prefix_len * sizeof(int32_t)) == 0);
+    const DagReuse reuse = dag_reuse(prefix_cached, lm->cached_dag_len, P, M, R, mask_rows);
+    if (reuse == DagReuse::OutOfStep) return -1;
 
     std::vector<int32_t> unique_rows, local_rows;
     if (n_queries > 0) {
@@ -698,7 +700,7 @@ int32_t mg_charlm_eval_dag_forward(
     }
     const int32_t U = (int32_t)unique_rows.size();
 
-    if (prefix_hit && R == M && lm->cached_dag_len == M) {
+    if (reuse == DagReuse::All) {
         if (U > 0) {
             std::vector<float> states((size_t)(1 + M) * D);
             std::memcpy(states.data(), lm->prefix_last.data(), (size_t)D * sizeof(float));
@@ -708,7 +710,7 @@ int32_t mg_charlm_eval_dag_forward(
         return 0;
     }
 
-    if (prefix_hit && R >= 2 && R < M && lm->cached_dag_len >= R) {
+    if (reuse == DagReuse::Tail) {
         const int32_t tailM = M - R;
         ggml_init_params gp{ggml_tensor_overhead() * ((size_t)L * 96 + 128) + ggml_graph_overhead_custom((size_t)L * 96 + 128, false), nullptr, true};
         ggml_context * ctx = ggml_init(gp);
@@ -800,7 +802,7 @@ int32_t mg_charlm_eval_dag_forward(
         return 0;
     }
 
-    if (prefix_hit) {
+    if (reuse == DagReuse::Prefix) {
         ggml_init_params gp{ggml_tensor_overhead() * ((size_t)L * 96 + 128) + ggml_graph_overhead_custom((size_t)L * 96 + 128, false), nullptr, true};
         ggml_context * ctx = ggml_init(gp);
         ggml_tensor * t_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);

@@ -267,6 +267,20 @@ inline bool has_arm_sme2() {
     return false;
 }
 
+/// What of the cache a forward plan may use. The plan says by its mask what it takes for cached: none for all of the
+/// `m` tokens, the last `m - reuse` rows, all `m` rows of the DAG, or the rows of the prefix too for nothing.
+enum class DagReuse { None, Prefix, Tail, All, OutOfStep };
+
+inline DagReuse dag_reuse(bool prefix_cached, int32_t cached_dag_len, int32_t p, int32_t m, int32_t reuse, size_t mask_rows) {
+    // Also when the ids are cached: the plan may tell contexts apart that have the same ids.
+    if (mask_rows == (size_t)(p + m)) return DagReuse::None;
+    if (!prefix_cached) return DagReuse::OutOfStep;
+    // More may be cached than the plan has: after a deletion the DAG can be the start of the last one.
+    if (reuse == m) return cached_dag_len >= m ? DagReuse::All : DagReuse::OutOfStep;
+    if (reuse >= 2) return cached_dag_len >= reuse ? DagReuse::Tail : DagReuse::OutOfStep;
+    return DagReuse::Prefix;
+}
+
 /// Returns ggml's `CPU_REPACK` buffer type if compiled in and available on this CPU.
 inline ggml_backend_buffer_type_t get_cpu_repack_buft() {
     ggml_backend_reg_t reg = ggml_backend_cpu_reg();

@@ -28,6 +28,10 @@
 #include <dispatch/dispatch.h>
 #include <sys/sysctl.h>
 #endif
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#define MITSUME_PAGE_VEC_MMAP 1
+#endif
 #if defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
 #endif
@@ -40,6 +44,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -248,8 +253,10 @@ struct BackendRunner {
     }
 };
 
-/// Runtime check for ARM64 SME2 support (e.g. Apple M4+).
+/// Runtime check for ARM64 SME2 support (e.g. Apple M4+). `MITSUME_GGML_NO_SME2=1` turns it off, to run what CPUs
+/// without it run.
 inline bool has_arm_sme2() {
+    if (env_int("MITSUME_GGML_NO_SME2", 0) != 0) return false;
 #if defined(__APPLE__) && (defined(__aarch64__) || defined(_M_ARM64))
     int sme2 = 0;
     size_t sz = sizeof(sme2);
@@ -320,11 +327,50 @@ inline bool can_cpu_repack(ggml_type type, int64_t ne1) {
     }
 }
 
-/// Convert raw MgTensorView (F32 or F16) into a flat float32 vector in row-major order.
-inline std::vector<float> view_to_f32(const MgTensorView & v) {
+/// Allocator of the buffers that only loading uses and of the scratch buffers that grow. Large ones are mapped on their
+/// own, so freeing them gives the pages back at once: malloc keeps large freed blocks dirty, and they would count for
+/// the process's whole life (an iOS keyboard extension is killed over that number).
+template <class T>
+struct PageAllocator {
+    using value_type = T;
+    static constexpr size_t MIN_MAPPED = 64 * 1024;
+    PageAllocator() = default;
+    template <class U>
+    PageAllocator(const PageAllocator<U> &) {}
+    T * allocate(size_t n) {
+        const size_t bytes = n * sizeof(T);
+#ifdef MITSUME_PAGE_VEC_MMAP
+        if (bytes >= MIN_MAPPED) {
+            void * p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+            if (p == MAP_FAILED) throw std::bad_alloc();
+            return (T *)p;
+        }
+#endif
+        return (T *)::operator new(bytes);
+    }
+    void deallocate(T * p, size_t n) {
+#ifdef MITSUME_PAGE_VEC_MMAP
+        if (n * sizeof(T) >= MIN_MAPPED) {
+            munmap(p, n * sizeof(T));
+            return;
+        }
+#endif
+        ::operator delete(p);
+    }
+    template <class U>
+    bool operator==(const PageAllocator<U> &) const { return true; }
+    template <class U>
+    bool operator!=(const PageAllocator<U> &) const { return false; }
+};
+template <class T>
+using PageVec = std::vector<T, PageAllocator<T>>;
+
+/// A tensor (F32 or F16) as a flat row-major FP32 vector, in a buffer for loading only (`view_to_host` for one to keep).
+template <class V = PageVec<float>>
+inline V view_to_f32(const MgTensorView & v) {
     size_t n = 1;
     for (int i = 0; i < v.ndim; ++i) n *= (size_t)v.shape[i];
-    std::vector<float> out(n);
+    V out(n);
     if (v.dtype == 0) {
         std::memcpy(out.data(), v.data, n * sizeof(float));
     } else if (v.dtype == 1) {
@@ -336,6 +382,10 @@ inline std::vector<float> view_to_f32(const MgTensorView & v) {
     return out;
 }
 
+inline std::vector<float> view_to_host(const MgTensorView & v) {
+    return view_to_f32<std::vector<float>>(v);
+}
+
 /// Load a 2D row-major `[expected_rows, expected_cols]` weight matrix from `tmap`, supporting both
 /// dense F32/F16 (`prefix + ".weight"`) and pre-quantized MLX Affine INT2/INT4/INT8 (`U32` `.weight`
 /// plus F16/F32 `.scales` and `.biases`).
@@ -344,7 +394,7 @@ inline bool load_matrix_f32(
     const std::string & prefix,
     int64_t expected_rows,
     int64_t expected_cols,
-    std::vector<float> & out,
+    PageVec<float> & out,
     std::string & err
 ) {
     const std::string w_name = prefix + ".weight";
@@ -406,8 +456,8 @@ inline bool load_matrix_f32(
             return false;
         }
 
-        const std::vector<float> scales = view_to_f32(vs);
-        const std::vector<float> biases = view_to_f32(vb);
+        const PageVec<float> scales = view_to_f32(vs);
+        const PageVec<float> biases = view_to_f32(vb);
         const uint32_t * w_u32 = (const uint32_t *)vw.data;
         out.resize((size_t)expected_rows * (size_t)expected_cols);
 
@@ -440,7 +490,7 @@ inline bool apply_optional_lora_f32(
     const std::string & proj_name,
     int64_t rows,
     int64_t cols,
-    std::vector<float> & w,
+    PageVec<float> & w,
     std::string & err
 ) {
     const std::string a_name = layer_prefix + proj_name + "_a.weight";
@@ -459,8 +509,8 @@ inline bool apply_optional_lora_f32(
         return false;
     }
     const int64_t r = va.shape[0];
-    const std::vector<float> a = view_to_f32(va); // [r, cols]
-    const std::vector<float> b = view_to_f32(vb); // [rows, r]
+    const PageVec<float> a = view_to_f32(va); // [r, cols]
+    const PageVec<float> b = view_to_f32(vb); // [rows, r]
     for (int64_t o = 0; o < rows; ++o) {
         float * w_row = w.data() + (size_t)o * (size_t)cols;
         const float * b_row = b.data() + (size_t)o * (size_t)r;
@@ -482,7 +532,7 @@ inline bool apply_optional_lora_f32(
 inline bool load_charlm_emb_f32(
     const std::unordered_map<std::string, MgTensorView> & tmap,
     int32_t D,
-    std::vector<float> & emb_f32,
+    PageVec<float> & emb_f32,
     int32_t & emb_rows,
     int32_t & emb_dim,
     std::string & err
@@ -512,9 +562,9 @@ inline bool load_charlm_emb_f32(
     const int32_t cut = (int32_t)vh.shape[0];
     const int32_t n_tail = (int32_t)vt.shape[0];
     const int32_t td = (int32_t)vt.shape[1];
-    const std::vector<float> h_f = view_to_f32(vh);
-    const std::vector<float> t_f = view_to_f32(vt);
-    const std::vector<float> p_f = view_to_f32(vp); // [D, td]
+    const PageVec<float> h_f = view_to_f32(vh);
+    const PageVec<float> t_f = view_to_f32(vt);
+    const PageVec<float> p_f = view_to_f32(vp); // [D, td]
     emb_rows = cut + n_tail;
     emb_dim = D;
     emb_f32.resize((size_t)emb_rows * (size_t)D);
@@ -557,11 +607,11 @@ inline bool load_charlm_layer_f32(
     std::vector<float> & ln1_b,
     std::vector<float> & ln2_w,
     std::vector<float> & ln2_b,
-    std::vector<float> & w_qkv,
-    std::vector<float> & w_proj,
-    std::vector<float> & w_fc_gate,
-    std::vector<float> & w_fc1,
-    std::vector<float> & w_fc2,
+    PageVec<float> & w_qkv,
+    PageVec<float> & w_proj,
+    PageVec<float> & w_fc_gate,
+    PageVec<float> & w_fc1,
+    PageVec<float> & w_fc2,
     std::string & err
 ) {
     auto get_req = [&](const std::string & name) -> const MgTensorView * {
@@ -612,14 +662,14 @@ inline bool load_charlm_layer_f32(
     const MgTensorView * v_ln1w = get_req(ln_pfx + "ln1.weight");
     const MgTensorView * v_ln2w = get_req(ln_pfx + "ln2.weight");
     if (!v_ln1w || !v_ln2w) return false;
-    ln1_w = view_to_f32(*v_ln1w);
-    ln2_w = view_to_f32(*v_ln2w);
+    ln1_w = view_to_host(*v_ln1w);
+    ln2_w = view_to_host(*v_ln2w);
     if (!use_rmsnorm) {
         const MgTensorView * v_ln1b = get_req(ln_pfx + "ln1.bias");
         const MgTensorView * v_ln2b = get_req(ln_pfx + "ln2.bias");
         if (!v_ln1b || !v_ln2b) return false;
-        ln1_b = view_to_f32(*v_ln1b);
-        ln2_b = view_to_f32(*v_ln2b);
+        ln1_b = view_to_host(*v_ln1b);
+        ln2_b = view_to_host(*v_ln2b);
     } else {
         ln1_b.clear();
         ln2_b.clear();
@@ -679,12 +729,12 @@ inline void upload_tensor_f32(ggml_tensor * t, const float * src) {
     if (t->type == GGML_TYPE_F32) {
         ggml_backend_tensor_set(t, src, 0, (size_t)(nrows * ncols) * sizeof(float));
     } else if (t->type == GGML_TYPE_F16) {
-        std::vector<ggml_fp16_t> tmp((size_t)(nrows * ncols));
+        PageVec<ggml_fp16_t> tmp((size_t)(nrows * ncols));
         ggml_fp32_to_fp16_row(src, tmp.data(), nrows * ncols);
         ggml_backend_tensor_set(t, tmp.data(), 0, tmp.size() * sizeof(ggml_fp16_t));
     } else {
         const size_t nbytes = ggml_nbytes(t);
-        std::vector<uint8_t> qbuf(nbytes);
+        PageVec<uint8_t> qbuf(nbytes);
         const int n_threads = (nrows >= 256) ? std::min((int)std::thread::hardware_concurrency(), 8) : 1;
         if (n_threads <= 1) {
             ggml_quantize_chunk(t->type, src, qbuf.data(), 0, nrows, ncols, nullptr);

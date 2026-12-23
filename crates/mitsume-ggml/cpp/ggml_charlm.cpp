@@ -1,5 +1,6 @@
 #include "ggml_common.hpp"
 #include "direct_charlm_sme2.hpp"
+#include <functional>
 
 using namespace mitsume_ggml;
 
@@ -418,16 +419,20 @@ MgCharLM * mg_charlm_create(const MgCharLMConfig * cfg, const MgTensorView * ten
         return ggml_new_tensor_2d(lm->weight_ctx, tp, ne0, ne1);
     };
 
-    std::vector<std::pair<ggml_tensor *, std::vector<float>>> uploads;
+    // The weights are read twice: here for their shapes and to report what is missing, then, once the buffers are
+    // allocated, one group at a time into them. Holding all of them as FP32 in between would double the peak memory.
+    std::vector<std::function<void()>> uploads;
+    std::string upload_err;
     const MgTensorView * v_nw = get_req("norm.weight");
     if (!v_nw) { delete lm; return nullptr; }
 
-    std::vector<float> emb_f32;
+    PageVec<float> emb_f32;
     std::string emb_err;
     if (!load_charlm_emb_f32(tmap, D, emb_f32, lm->emb_rows, lm->emb_dim, emb_err)) {
         set_err(err_buf, err_cap, emb_err);
         delete lm; return nullptr;
     }
+    emb_f32 = PageVec<float>(); // `= {}` would keep the memory
     lm->kv_heads = (cfg->kv_heads > 0 ? cfg->kv_heads : cfg->heads);
     if (cfg->heads % lm->kv_heads != 0) {
         set_err(err_buf, err_cap, "charlm heads not divisible by kv_heads");
@@ -444,60 +449,72 @@ MgCharLM * mg_charlm_create(const MgCharLMConfig * cfg, const MgTensorView * ten
         const MgTensorView * v_nb = get_req("norm.bias");
         if (!v_nb) { delete lm; return nullptr; }
         lm->norm_b = ggml_new_tensor_1d(lm->weight_ctx, GGML_TYPE_F32, D);
-        uploads.emplace_back(lm->norm_b, view_to_f32(*v_nb));
+        uploads.emplace_back([=] { upload_tensor_f32(lm->norm_b, view_to_f32(*v_nb).data()); });
     }
-    uploads.emplace_back(lm->emb_f16, emb_f32);
     if (E != D) {
-        std::vector<float> ep_in;
+        PageVec<float> ep_in;
         std::string ep_err;
         if (!load_matrix_f32(tmap, "emb_proj", (int64_t)D, (int64_t)E, ep_in, ep_err)) {
             set_err(err_buf, err_cap, ep_err);
             delete lm; return nullptr;
         }
-        std::vector<float> ep_out((size_t)E * D);
+        PageVec<float> ep_out((size_t)E * D);
         for (int32_t d = 0; d < D; ++d) {
             for (int32_t e = 0; e < E; ++e) {
                 ep_out[(size_t)e * D + d] = ep_in[(size_t)d * E + e];
             }
         }
         lm->emb_proj_in = ggml_new_tensor_2d(lm->weight_ctx, GGML_TYPE_F16, E, D);
-        uploads.emplace_back(lm->emb_proj_in, std::move(ep_in));
+        uploads.emplace_back([lm, w = std::move(ep_in)] { upload_tensor_f32(lm->emb_proj_in, w.data()); });
         lm->emb_proj_out = ggml_new_tensor_2d(lm->weight_ctx, GGML_TYPE_F16, D, E);
-        uploads.emplace_back(lm->emb_proj_out, std::move(ep_out));
+        uploads.emplace_back([lm, w = std::move(ep_out)] { upload_tensor_f32(lm->emb_proj_out, w.data()); });
     }
     lm->emb_head = new_2d_matmul_w(q_head, E, lm->emb_rows);
-    uploads.emplace_back(lm->emb_head, std::move(emb_f32));
-    uploads.emplace_back(lm->norm_w, view_to_f32(*v_nw));
+    uploads.emplace_back([&, lm] {
+        PageVec<float> emb;
+        if (!load_charlm_emb_f32(tmap, D, emb, lm->emb_rows, lm->emb_dim, upload_err)) return;
+        upload_tensor_f32(lm->emb_f16, emb.data());
+        upload_tensor_f32(lm->emb_head, emb.data());
+    });
+    uploads.emplace_back([=] { upload_tensor_f32(lm->norm_w, view_to_f32(*v_nw).data()); });
 
     const int32_t F_default = cfg->ffn;
     const int32_t hd = D / cfg->heads;
     const int32_t qkv_out = (cfg->heads + 2 * lm->kv_heads) * hd;
     lm->blocks.resize(cfg->layers);
+    struct LayerWeights {
+        std::vector<float> ln1w, ln1b, ln2w, ln2b;
+        PageVec<float> qkv, proj, fc_gate, fc1, fc2;
+        int32_t F = 0;
+    };
+    const auto load_layer = [&](int i, LayerWeights & w, std::string & err) {
+        w.F = F_default;
+        return load_charlm_layer_f32(tmap, i, D, qkv_out, F_default,
+                                     cfg->layer_map_len > 0 ? cfg->layer_map : nullptr, cfg->layer_map_len,
+                                     cfg->attn_map_len > 0 ? cfg->attn_map : nullptr, cfg->attn_map_len,
+                                     cfg->ffn_map_len > 0 ? cfg->ffn_map : nullptr, cfg->ffn_map_len,
+                                     lm->use_rmsnorm, lm->is_swiglu, w.F,
+                                     w.ln1w, w.ln1b, w.ln2w, w.ln2b,
+                                     w.qkv, w.proj, w.fc_gate, w.fc1, w.fc2, err);
+    };
     for (int i = 0; i < cfg->layers; ++i) {
         auto & blk = lm->blocks[i];
-        std::vector<float> ln1w, ln1b, ln2w, ln2b, w_qkv, w_proj, w_fc_gate, w_fc1, w_fc2;
-        std::string w_err;
-        int32_t F = F_default;
-        if (!load_charlm_layer_f32(tmap, i, D, qkv_out, F_default,
-                                   cfg->layer_map_len > 0 ? cfg->layer_map : nullptr, cfg->layer_map_len,
-                                   cfg->attn_map_len > 0 ? cfg->attn_map : nullptr, cfg->attn_map_len,
-                                   cfg->ffn_map_len > 0 ? cfg->ffn_map : nullptr, cfg->ffn_map_len,
-                                   lm->use_rmsnorm, lm->is_swiglu, F,
-                                   ln1w, ln1b, ln2w, ln2b,
-                                   w_qkv, w_proj, w_fc_gate, w_fc1, w_fc2, w_err)) {
-            set_err(err_buf, err_cap, w_err);
-            delete lm; return nullptr;
+        int32_t F;
+        {
+            LayerWeights w;
+            std::string w_err;
+            if (!load_layer(i, w, w_err)) {
+                set_err(err_buf, err_cap, w_err);
+                delete lm; return nullptr;
+            }
+            F = w.F;
         }
         const ggml_type q_ffn_layer = pick_lm_quant(cfg->quant_mode, F);
         blk.ln1_w = ggml_new_tensor_1d(lm->weight_ctx, GGML_TYPE_F32, D);
         blk.ln2_w = ggml_new_tensor_1d(lm->weight_ctx, GGML_TYPE_F32, D);
-        uploads.emplace_back(blk.ln1_w, std::move(ln1w));
-        uploads.emplace_back(blk.ln2_w, std::move(ln2w));
         if (!lm->use_rmsnorm) {
             blk.ln1_b = ggml_new_tensor_1d(lm->weight_ctx, GGML_TYPE_F32, D);
             blk.ln2_b = ggml_new_tensor_1d(lm->weight_ctx, GGML_TYPE_F32, D);
-            uploads.emplace_back(blk.ln1_b, std::move(ln1b));
-            uploads.emplace_back(blk.ln2_b, std::move(ln2b));
         }
         blk.qkv_w = new_2d_matmul_w(q_d, D, (int64_t)qkv_out);
         blk.proj_w = new_2d_matmul_w(q_d, D, D);
@@ -506,20 +523,30 @@ MgCharLM * mg_charlm_create(const MgCharLMConfig * cfg, const MgTensorView * ten
         if (lm->runner.is_metal && lm->is_swiglu && q_d == GGML_TYPE_F16 &&
             D == 512 && F > 64 && F < 1024 && F % 64 == 0) {
             blk.fc_gate_up_w = new_2d_matmul_w(q_d, D, 2 * F);
-            w_fc_gate.insert(w_fc_gate.end(), w_fc1.begin(), w_fc1.end());
-            uploads.emplace_back(blk.fc_gate_up_w, std::move(w_fc_gate));
         } else {
-            if (lm->is_swiglu) {
-                blk.fc_gate_w = new_2d_matmul_w(q_d, D, F);
-                uploads.emplace_back(blk.fc_gate_w, std::move(w_fc_gate));
-            }
+            if (lm->is_swiglu) blk.fc_gate_w = new_2d_matmul_w(q_d, D, F);
             blk.fc1_w = new_2d_matmul_w(q_d, D, F);
-            uploads.emplace_back(blk.fc1_w, std::move(w_fc1));
         }
         blk.fc2_w = new_2d_matmul_w(q_ffn_layer, F, D);
-        uploads.emplace_back(blk.qkv_w, std::move(w_qkv));
-        uploads.emplace_back(blk.proj_w, std::move(w_proj));
-        uploads.emplace_back(blk.fc2_w, std::move(w_fc2));
+        uploads.emplace_back([&, i] {
+            LayerWeights w;
+            if (!load_layer(i, w, upload_err)) return;
+            const auto & b = lm->blocks[i];
+            upload_tensor_f32(b.ln1_w, w.ln1w.data());
+            upload_tensor_f32(b.ln2_w, w.ln2w.data());
+            if (b.ln1_b) upload_tensor_f32(b.ln1_b, w.ln1b.data());
+            if (b.ln2_b) upload_tensor_f32(b.ln2_b, w.ln2b.data());
+            if (b.fc_gate_up_w) {
+                w.fc_gate.insert(w.fc_gate.end(), w.fc1.begin(), w.fc1.end());
+                upload_tensor_f32(b.fc_gate_up_w, w.fc_gate.data());
+            } else {
+                if (b.fc_gate_w) upload_tensor_f32(b.fc_gate_w, w.fc_gate.data());
+                upload_tensor_f32(b.fc1_w, w.fc1.data());
+            }
+            upload_tensor_f32(b.qkv_w, w.qkv.data());
+            upload_tensor_f32(b.proj_w, w.proj.data());
+            upload_tensor_f32(b.fc2_w, w.fc2.data());
+        });
     }
 
     lm->weight_buf = ggml_backend_alloc_ctx_tensors(lm->weight_ctx, lm->runner.backend);
@@ -538,8 +565,12 @@ MgCharLM * mg_charlm_create(const MgCharLMConfig * cfg, const MgTensorView * ten
         ggml_free(lm->repack_ctx);
         lm->repack_ctx = nullptr;
     }
-    for (auto & kv : uploads) {
-        upload_tensor_f32(kv.first, kv.second.data());
+    for (auto & upload : uploads) {
+        upload();
+        if (!upload_err.empty()) {
+            set_err(err_buf, err_cap, upload_err);
+            delete lm; return nullptr;
+        }
     }
     return lm;
 }

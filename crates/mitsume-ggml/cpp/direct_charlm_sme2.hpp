@@ -15,7 +15,7 @@
 namespace mitsume_ggml {
 
 struct DirectMatScratch {
-    std::vector<uint8_t> lhs_sme2;
+    PageVec<uint8_t> lhs_sme2;
     mitsume_cpu::AlignedVec<mitsume_cpu::ActBlockQ8> act_q8;
 };
 
@@ -47,7 +47,7 @@ struct Sme2PackedWeight {
             nr = kai_get_nr_matmul_clamp_f32_bf16p2vlx2_bf16p2vlx2_2vlx2vl_sme2_mopa();
             kr = kai_get_kr_matmul_clamp_f32_bf16p2vlx2_bf16p2vlx2_2vlx2vl_sme2_mopa();
             sr = kai_get_sr_matmul_clamp_f32_bf16p2vlx2_bf16p2vlx2_2vlx2vl_sme2_mopa();
-            std::vector<float> w_kxn(K * N);
+            PageVec<float> w_kxn(K * N);
             parallel_for_chunks((int32_t)K, 64, [&](int32_t k0, int32_t k1) {
                 for (int32_t c = k0; c < k1; ++c) {
                     float * dst = w_kxn.data() + (size_t)c * N;
@@ -134,7 +134,7 @@ struct DirectSme2CharLM {
     bool is_swiglu = false;
     std::string backend_label;
 
-    std::vector<float> emb_f32;       // [emb_rows, emb_dim]
+    std::vector<ggml_fp16_t> emb_f16; // [emb_rows, emb_dim]: half the size of FP32; only the expanded tail rows are rounded
     std::vector<float> emb_proj_f32;  // [D, emb_dim] when emb_dim != D (empty otherwise)
     std::vector<float> norm_w, norm_b;
     Sme2PackedWeight emb_proj_out;    // [emb_dim, D] when emb_dim != D
@@ -148,7 +148,7 @@ struct DirectSme2CharLM {
 
     // [prefix | DAG | spare capacity] for each KV head, with a stable
     // stride across keystrokes and no separate prefix/DAG copies.
-    struct KVLayer { std::vector<float> k, v; };
+    struct KVLayer { PageVec<float> k, v; };
     std::vector<KVLayer> kv_cache;
     int32_t kv_stride = 0;
     std::vector<int32_t> cached_prefix_ids;
@@ -162,22 +162,22 @@ struct DirectSme2CharLM {
     // Reusable scratch buffers (zero per-call malloc/zero-init)
     DirectMatScratch lhs_scratch;
     bool use_sme2 = false;
-    std::vector<float> x_buf;
-    std::vector<float> norm_buf;
-    std::vector<float> qkv_buf;
-    std::vector<float> attn_buf;
-    std::vector<float> tmp_d_buf;
-    std::vector<float> hid_buf;
-    std::vector<float> hid2_buf;
-    std::vector<float> scores_buf, sparse_buf;
+    PageVec<float> x_buf;
+    PageVec<float> norm_buf;
+    PageVec<float> qkv_buf;
+    PageVec<float> attn_buf;
+    PageVec<float> tmp_d_buf;
+    PageVec<float> hid_buf;
+    PageVec<float> hid2_buf;
+    PageVec<float> scores_buf, sparse_buf;
     std::vector<int32_t> mask_row_off, mask_col_idx, mask_prefix;
     std::vector<float> mask_col_val;
-    std::vector<float> k_full_buf;
-    std::vector<float> v_full_buf;
-    std::vector<float> u_states_buf;
-    std::vector<float> emb_tmp_buf;
-    std::vector<float> u_low_buf;
-    std::vector<float> logits_buf, lse_buf;
+    PageVec<float> k_full_buf;
+    PageVec<float> v_full_buf;
+    PageVec<float> u_states_buf;
+    PageVec<float> emb_tmp_buf;
+    PageVec<float> u_low_buf;
+    PageVec<float> logits_buf, lse_buf;
 
     bool init(const MgCharLMConfig & c, const TensorMap & tmap, std::string & err) {
         cfg = c;
@@ -215,6 +215,7 @@ struct DirectSme2CharLM {
 
         const MgTensorView * v_nw = get_req("norm.weight");
         if (!v_nw) return false;
+        PageVec<float> emb_f32;
         if (!load_charlm_emb_f32(tmap, D, emb_f32, emb_rows, emb_dim, err)) return false;
 
         kv_heads = (cfg.kv_heads > 0 ? cfg.kv_heads : H);
@@ -227,18 +228,20 @@ struct DirectSme2CharLM {
                      tmap.find("ffns.0.fc_gate.weight") != tmap.end());
 
         out_vocab = std::min(emb_rows, cfg.output_vocab_size);
-        norm_w = view_to_f32(*v_nw);
+        norm_w = view_to_host(*v_nw);
         if (!use_rmsnorm) {
             const MgTensorView * v_nb = get_req("norm.bias");
             if (!v_nb) return false;
-            norm_b = view_to_f32(*v_nb);
+            norm_b = view_to_host(*v_nb);
         } else {
             norm_b.clear();
         }
 
         if (emb_dim != D) {
-            if (!load_matrix_f32(tmap, "emb_proj", (int64_t)D, (int64_t)emb_dim, emb_proj_f32, err)) return false;
-            std::vector<float> ep_t((size_t)emb_dim * D);
+            PageVec<float> ep;
+            if (!load_matrix_f32(tmap, "emb_proj", (int64_t)D, (int64_t)emb_dim, ep, err)) return false;
+            emb_proj_f32.assign(ep.begin(), ep.end());
+            PageVec<float> ep_t((size_t)emb_dim * D);
             for (int32_t d = 0; d < D; ++d) {
                 for (int32_t e = 0; e < emb_dim; ++e) {
                     ep_t[(size_t)e * D + d] = emb_proj_f32[(size_t)d * emb_dim + e];
@@ -262,6 +265,9 @@ struct DirectSme2CharLM {
 
         // Pack all layer weights + output vocab head ([out_vocab, emb_dim], always lossless F16/F32/BF16)
         emb_head.pack_nxk_f32(emb_f32.data(), (size_t)out_vocab, (size_t)emb_dim, use_sme2, false);
+        emb_f16.resize(emb_f32.size());
+        ggml_fp32_to_fp16_row(emb_f32.data(), emb_f16.data(), (int64_t)emb_f32.size());
+        emb_f32 = PageVec<float>(); // `= {}` would keep the memory
 
         const int32_t F_default = cfg.ffn;
         const int32_t qkv_out = (H + 2 * kv_heads) * hd;
@@ -271,7 +277,7 @@ struct DirectSme2CharLM {
         std::unordered_map<int32_t, int32_t> attention_owners;
         for (int32_t l = 0; l < L; ++l) {
             auto & blk = blocks[l];
-            std::vector<float> w_qkv, w_prj, w_fc_gate, w_fc1, w_fc2;
+            PageVec<float> w_qkv, w_prj, w_fc_gate, w_fc1, w_fc2;
             int32_t F = F_default;
             if (!load_charlm_layer_f32(tmap, l, D, qkv_out, F_default,
                                        cfg.layer_map_len > 0 ? cfg.layer_map : nullptr, cfg.layer_map_len,
@@ -299,7 +305,7 @@ struct DirectSme2CharLM {
                 blk.proj.pack_nxk_f32(w_prj.data(), (size_t)D, (size_t)D, use_sme2, use_int8);
             }
             if (is_swiglu) {
-                std::vector<float> w_gu((size_t)(2 * F) * D);
+                PageVec<float> w_gu((size_t)(2 * F) * D);
                 std::memcpy(w_gu.data(), w_fc_gate.data(), w_fc_gate.size() * sizeof(float));
                 std::memcpy(w_gu.data() + w_fc_gate.size(), w_fc1.data(), w_fc1.size() * sizeof(float));
                 blk.fc1.pack_nxk_f32(w_gu.data(), (size_t)(2 * F), (size_t)D, use_sme2, use_int8);
@@ -657,15 +663,14 @@ struct DirectSme2CharLM {
         if (emb_dim == D) {
             for (int32_t t = 0; t < T; ++t) {
                 int32_t tid = std::clamp(ids[t], 0, emb_rows - 1);
-                std::memcpy(x_buf.data() + (size_t)t * D, emb_f32.data() + (size_t)tid * D, (size_t)D * sizeof(float));
+                ggml_fp16_to_fp32_row(emb_f16.data() + (size_t)tid * D, x_buf.data() + (size_t)t * D, D);
             }
         } else {
             const size_t te = (size_t)T * emb_dim;
             if (emb_tmp_buf.size() < te) emb_tmp_buf.resize(te);
             for (int32_t t = 0; t < T; ++t) {
                 int32_t tid = std::clamp(ids[t], 0, emb_rows - 1);
-                std::memcpy(emb_tmp_buf.data() + (size_t)t * emb_dim,
-                            emb_f32.data() + (size_t)tid * emb_dim, (size_t)emb_dim * sizeof(float));
+                ggml_fp16_to_fp32_row(emb_f16.data() + (size_t)tid * emb_dim, emb_tmp_buf.data() + (size_t)t * emb_dim, emb_dim);
             }
             mitsume_cpu::cpu_sgemm_nt(T, D, emb_dim, 1.0f, emb_tmp_buf.data(), emb_dim,
                                       emb_proj_f32.data(), emb_dim, 0.0f, x_buf.data(), D);
@@ -933,26 +938,31 @@ struct DirectSme2CharLM {
         float * out_logprobs
     ) {
         if (U == 0 || n_queries == 0) return;
-        const size_t need = (size_t)U * out_vocab;
-        if (logits_buf.size() < need) logits_buf.resize(need);
+        const float * low = u_states;
         if (emb_dim != cfg.d_model) {
             const size_t ul = (size_t)U * emb_dim;
             if (u_low_buf.size() < ul) u_low_buf.resize(ul);
             emb_proj_out.matmul(u_states, (size_t)U, u_low_buf.data(), lhs_scratch);
-            emb_head.matmul(u_low_buf.data(), (size_t)U, logits_buf.data(), lhs_scratch);
-        } else {
-            emb_head.matmul(u_states, (size_t)U, logits_buf.data(), lhs_scratch);
+            low = u_low_buf.data();
         }
 
-        if (lse_buf.size() < (size_t)U) lse_buf.resize(U);
-        row_logsumexp_f32(logits_buf.data(), U, out_vocab, out_vocab, lse_buf.data());
-        for (size_t i = 0; i < n_queries; ++i) {
-            int32_t lr = local_rows[i];
-            int32_t tok = q_toks[i];
-            if (lr >= 0 && lr < U && tok >= 0 && tok < out_vocab) {
-                out_logprobs[i] = logits_buf[(size_t)lr * out_vocab + tok] - lse_buf[lr];
-            } else {
-                out_logprobs[i] = -30.0f;
+        // A block of rows at a time: a row is 30 KB of logits, and a long reading asks for hundreds.
+        constexpr int32_t ROWS = 64;
+        const size_t need = (size_t)std::min(U, ROWS) * out_vocab;
+        if (logits_buf.size() < need) logits_buf.resize(need);
+        if (lse_buf.size() < (size_t)ROWS) lse_buf.resize(ROWS);
+        for (int32_t u0 = 0; u0 < U; u0 += ROWS) {
+            const int32_t rows = std::min(ROWS, U - u0);
+            emb_head.matmul(low + (size_t)u0 * emb_dim, (size_t)rows, logits_buf.data(), lhs_scratch);
+            row_logsumexp_f32(logits_buf.data(), rows, out_vocab, out_vocab, lse_buf.data());
+            for (size_t i = 0; i < n_queries; ++i) {
+                const int32_t lr = local_rows[i] - u0;
+                const int32_t tok = q_toks[i];
+                if (lr >= 0 && lr < rows && tok >= 0 && tok < out_vocab) {
+                    out_logprobs[i] = logits_buf[(size_t)lr * out_vocab + tok] - lse_buf[lr];
+                } else if (u0 == 0 && (local_rows[i] < 0 || local_rows[i] >= U || tok < 0 || tok >= out_vocab)) {
+                    out_logprobs[i] = -30.0f;
+                }
             }
         }
     }

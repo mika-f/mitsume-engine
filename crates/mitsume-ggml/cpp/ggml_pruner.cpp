@@ -1,5 +1,7 @@
 #include "ggml_common.hpp"
 
+#include <functional>
+
 using namespace mitsume_ggml;
 
 namespace {
@@ -105,19 +107,19 @@ struct MgPruner {
     std::vector<uint32_t> last_reading_pos;
     std::vector<int32_t> last_edge_starts;
     std::vector<int32_t> last_edge_ends;
-    std::vector<float> lower_x;          // [T, D]
-    std::vector<float> lower_edge_feat;  // [E, D]
+    PageVec<float> lower_x;          // [T, D]
+    PageVec<float> lower_edge_feat;  // [E, D]
     // Reusable scratch buffers for zero-allocation direct CPU execution
-    std::vector<float> scratch_q;
-    std::vector<float> scratch_norm;
-    std::vector<float> scratch_hid;
-    std::vector<float> scratch_both;
+    PageVec<float> scratch_q;
+    PageVec<float> scratch_norm;
+    PageVec<float> scratch_hid;
+    PageVec<float> scratch_both;
     // An engine runs one conversion at a time. Attention and FFN finish before the
     // next layer, so their temporaries can share capacity across both passes.
-    std::vector<float> scratch_qkv, scratch_kv, scratch_ctx, scratch_scores;
-    std::vector<float> scratch_surf, scratch_bag, scratch_word, scratch_proj;
-    std::vector<float> scratch_reading, scratch_mem, scratch_x, scratch_bias;
-    std::vector<float> scratch_psum, scratch_stack, scratch_stack_mem, scratch_stack_norm;
+    PageVec<float> scratch_qkv, scratch_kv, scratch_ctx, scratch_scores;
+    PageVec<float> scratch_surf, scratch_bag, scratch_word, scratch_proj;
+    PageVec<float> scratch_reading, scratch_mem, scratch_x, scratch_bias;
+    PageVec<float> scratch_psum, scratch_stack, scratch_stack_mem, scratch_stack_norm;
     std::unordered_map<const ggml_tensor *, mitsume_cpu::PackedF32Mat> packed_w;
 
     ~MgPruner() {
@@ -195,7 +197,7 @@ ggml_tensor * run_encoder_layer(ggml_context * ctx, ggml_tensor * x, const Prune
 
 /// Computes span + edge_feat [E, D] on CPU from reading_proj [N, 3*D] + bias [D] + edge_feat [E, D]
 /// using O(1) prefix-sum span means, parallelized across edges (and optional fused LayerNorm when ln_w/ln_b != nullptr).
-void compute_span_plus_feat_cpu(std::vector<float> & psum, const float * reading_proj, int32_t n_reading,
+void compute_span_plus_feat_cpu(PageVec<float> & psum, const float * reading_proj, int32_t n_reading,
                                 const float * bias, const int32_t * starts, const int32_t * ends,
                                 const float * edge_feat, int32_t n_edges, int32_t D, float * out,
                                 const float * ln_w = nullptr, const float * ln_b = nullptr) {
@@ -383,7 +385,7 @@ inline void direct_softmax_rows(float * scores, int32_t rows, int32_t cols) {
 
 inline void direct_ffn_buf(const MgPruner * p, const float * x, int32_t M, int32_t D,
                            const PrunerLinW & fc1, const PrunerLinW & fc2,
-                           float * out, std::vector<float> & hid, float beta = 0.0f) {
+                           float * out, PageVec<float> & hid, float beta = 0.0f) {
     const int32_t F = (int32_t)fc1.w->ne[1];
     const size_t need = (size_t)M * F;
     if (hid.size() < need) hid.resize(need);
@@ -507,7 +509,7 @@ inline void direct_mha_cross(MgPruner * p, const float * q_in, int32_t K, const 
     direct_linear(p, ctx.data(), K, D, w.out_w, w.out_b, out, beta);
 }
 
-inline void direct_enc_layer(MgPruner * p, std::vector<float> & x, int32_t T, int32_t D,
+inline void direct_enc_layer(MgPruner * p, PageVec<float> & x, int32_t T, int32_t D,
                              const PrunerEncLayerW & layer, int32_t heads) {
     auto & norm = p->scratch_norm;
     norm.resize((size_t)T * D);
@@ -569,7 +571,7 @@ MgPruner * mg_pruner_create(const MgPrunerConfig * cfg, const MgTensorView * ten
     auto it_char = tmap.find("char_emb.weight");
     if (it_char != tmap.end()) {
         p->char_vocab = (int32_t)it_char->second.shape[0];
-        p->char_emb = view_to_f32(it_char->second);
+        p->char_emb = view_to_host(it_char->second);
     } else {
         const MgTensorView * v_ch = get_req("char_emb_head.weight");
         const MgTensorView * v_ct = get_req("char_emb_tail.weight");
@@ -582,9 +584,9 @@ MgPruner * mg_pruner_create(const MgPrunerConfig * cfg, const MgTensorView * ten
             set_err(err_buf, err_cap, "pruner bad 2-band char_emb shapes");
             delete p; return nullptr;
         }
-        std::vector<float> h_f = view_to_f32(*v_ch);
-        std::vector<float> t_f = view_to_f32(*v_ct);
-        std::vector<float> p_f = view_to_f32(*v_cp); // [D, r_tail]
+        PageVec<float> h_f = view_to_f32(*v_ch);
+        PageVec<float> t_f = view_to_f32(*v_ct);
+        PageVec<float> p_f = view_to_f32(*v_cp); // [D, r_tail]
         p->char_vocab = n_head + n_tail;
         p->char_emb.resize((size_t)p->char_vocab * D);
         std::memcpy(p->char_emb.data(), h_f.data(), h_f.size() * sizeof(float));
@@ -603,16 +605,16 @@ MgPruner * mg_pruner_create(const MgPrunerConfig * cfg, const MgTensorView * ten
     const MgTensorView * v_pos = get_req("pos_emb.weight");
     const MgTensorView * v_slen = get_req("surf_len_emb.weight");
     if (!v_seg || !v_pos || !v_slen) { delete p; return nullptr; }
-    p->seg_emb = view_to_f32(*v_seg);
-    p->pos_emb = view_to_f32(*v_pos);
-    p->surf_len_emb = view_to_f32(*v_slen);
+    p->seg_emb = view_to_host(*v_seg);
+    p->pos_emb = view_to_host(*v_pos);
+    p->surf_len_emb = view_to_host(*v_slen);
 
     const char * ft_names[5] = {"kind_emb.weight", "rank_emb.weight", "mcost_emb.weight", "scost_emb.weight", "len_emb.weight"};
     for (int i = 0; i < 5; ++i) {
         const MgTensorView * vt = get_req(ft_names[i]);
         if (!vt) { delete p; return nullptr; }
         p->feat_rows[i] = (int32_t)vt->shape[0];
-        p->feat_tables[i] = view_to_f32(*vt);
+        p->feat_tables[i] = view_to_host(*vt);
     }
 
     if (cfg->style_axes > 0) {
@@ -620,7 +622,7 @@ MgPruner * mg_pruner_create(const MgPrunerConfig * cfg, const MgTensorView * ten
         for (int a = 0; a < cfg->style_axes; ++a) {
             const MgTensorView * vs = get_req("style_emb_" + std::to_string(a) + ".weight");
             if (!vs) { delete p; return nullptr; }
-            p->style_tables[a] = view_to_f32(*vs);
+            p->style_tables[a] = view_to_host(*vs);
             for (float & x : p->style_tables[a]) x *= cfg->style_scale;
         }
     }
@@ -631,7 +633,7 @@ MgPruner * mg_pruner_create(const MgPrunerConfig * cfg, const MgTensorView * ten
             const MgTensorView * vh = get_req("hist_emb_" + std::to_string(c) + ".weight");
             if (!vh) { delete p; return nullptr; }
             p->history_rows[c] = (int32_t)vh->shape[0];
-            p->history_tables[c] = view_to_f32(*vh);
+            p->history_tables[c] = view_to_host(*vh);
             for (float & x : p->history_tables[c]) x *= cfg->history_scale;
         }
     }
@@ -646,13 +648,13 @@ MgPruner * mg_pruner_create(const MgPrunerConfig * cfg, const MgTensorView * ten
             p->word_dim = (int32_t)it_i8->second.shape[1];
             p->word_emb_i8.resize((size_t)it_i8->second.shape[0] * p->word_dim);
             std::memcpy(p->word_emb_i8.data(), it_i8->second.data, p->word_emb_i8.size());
-            p->word_emb_scale = view_to_f32(it_sc->second);
+            p->word_emb_scale = view_to_host(it_sc->second);
         } else {
             const MgTensorView * vw = get_req("word_emb.weight");
             if (!vw) { delete p; return nullptr; }
             p->word_int8 = false;
             p->word_dim = (int32_t)vw->shape[1];
-            p->word_emb_f32 = view_to_f32(*vw);
+            p->word_emb_f32 = view_to_host(*vw);
         }
     }
 
@@ -665,19 +667,21 @@ MgPruner * mg_pruner_create(const MgPrunerConfig * cfg, const MgTensorView * ten
         return ggml_new_tensor_2d(p->weight_ctx, GGML_TYPE_F32, ne0, ne1);
     };
 
-    std::vector<std::pair<ggml_tensor *, std::vector<float>>> uploads;
+    // The values are read only when their tensor is filled, one tensor at a time, to keep the peak while loading low.
+    // The views outlive this function's uses of them.
+    std::vector<std::pair<ggml_tensor *, std::function<PageVec<float>()>>> uploads;
     auto reg_1d = [&](const std::string & name) -> ggml_tensor * {
         const MgTensorView * v = get_req(name);
         if (!v) return nullptr;
         ggml_tensor * t = ggml_new_tensor_1d(p->weight_ctx, GGML_TYPE_F32, v->shape[0]);
-        uploads.emplace_back(t, view_to_f32(*v));
+        uploads.emplace_back(t, [v] { return view_to_f32(*v); });
         return t;
     };
     auto reg_2d = [&](const std::string & name) -> ggml_tensor * {
         const MgTensorView * v = get_req(name);
         if (!v) return nullptr;
         ggml_tensor * t = new_pruner_2d(v->shape[1], v->shape[0]);
-        uploads.emplace_back(t, view_to_f32(*v));
+        uploads.emplace_back(t, [v] { return view_to_f32(*v); });
         return t;
     };
     auto reg_ln = [&](const std::string & prefix, PrunerLNW & out) -> bool {
@@ -701,16 +705,24 @@ MgPruner * mg_pruner_create(const MgPrunerConfig * cfg, const MgTensorView * ten
         const MgTensorView * v_in_w = get_req(prefix + ".in_proj_weight");
         const MgTensorView * v_in_b = get_req(prefix + ".in_proj_bias");
         if (!v_in_w || !v_in_b) return false;
-        auto full_w = view_to_f32(*v_in_w); // [3*D, D]
-        auto full_b = view_to_f32(*v_in_b); // [3*D]
         out.q_w = new_pruner_2d(D, D);
         out.q_b = ggml_new_tensor_1d(p->weight_ctx, GGML_TYPE_F32, D);
         out.kv_w = new_pruner_2d(D, 2 * D);
         out.kv_b = ggml_new_tensor_1d(p->weight_ctx, GGML_TYPE_F32, 2 * D);
-        uploads.emplace_back(out.q_w, std::vector<float>(full_w.begin(), full_w.begin() + (size_t)D * D));
-        uploads.emplace_back(out.q_b, std::vector<float>(full_b.begin(), full_b.begin() + D));
-        uploads.emplace_back(out.kv_w, std::vector<float>(full_w.begin() + (size_t)D * D, full_w.end()));
-        uploads.emplace_back(out.kv_b, std::vector<float>(full_b.begin() + D, full_b.end()));
+        // in_proj is [3*D, D] and its bias [3*D]: the first D rows are q, the others k and v.
+        auto head = [](const MgTensorView * v, size_t n) {
+            auto full = view_to_f32(*v);
+            return PageVec<float>(full.begin(), full.begin() + n);
+        };
+        auto tail = [](const MgTensorView * v, size_t n) {
+            auto full = view_to_f32(*v);
+            return PageVec<float>(full.begin() + n, full.end());
+        };
+        const size_t q_size = (size_t)D * D, q_bias = (size_t)D;
+        uploads.emplace_back(out.q_w, [=] { return head(v_in_w, q_size); });
+        uploads.emplace_back(out.q_b, [=] { return head(v_in_b, q_bias); });
+        uploads.emplace_back(out.kv_w, [=] { return tail(v_in_w, q_size); });
+        uploads.emplace_back(out.kv_b, [=] { return tail(v_in_b, q_bias); });
         out.out_w = reg_2d(prefix + ".out_proj.weight");
         out.out_b = reg_1d(prefix + ".out_proj.bias");
         return out.out_w && out.out_b;
@@ -719,20 +731,23 @@ MgPruner * mg_pruner_create(const MgPrunerConfig * cfg, const MgTensorView * ten
         const MgTensorView * vw = get_req(name + ".weight");
         const MgTensorView * vb = get_req(name + ".bias");
         if (!vw || !vb) return false;
-        auto w_raw = view_to_f32(*vw); // [D, 3*D]
-        std::vector<float> w_re((size_t)3 * D * D);
-        for (int32_t part = 0; part < 3; ++part) {
-            for (int32_t out_c = 0; out_c < D; ++out_c) {
-                for (int32_t in_c = 0; in_c < D; ++in_c) {
-                    w_re[((size_t)part * D + out_c) * D + in_c] = w_raw[(size_t)out_c * 3 * D + (size_t)part * D + in_c];
-                }
-            }
-        }
-        host_b = view_to_f32(*vb);
+        host_b = view_to_host(*vb);
         out.w = new_pruner_2d(D, 3 * D);
         out.b = ggml_new_tensor_1d(p->weight_ctx, GGML_TYPE_F32, D);
-        uploads.emplace_back(out.w, std::move(w_re));
-        uploads.emplace_back(out.b, host_b);
+        uploads.emplace_back(out.w, [vw, D] {
+            auto w_raw = view_to_f32(*vw); // [D, 3*D]
+            PageVec<float> w_re((size_t)3 * D * D);
+            for (int32_t part = 0; part < 3; ++part) {
+                for (int32_t out_c = 0; out_c < D; ++out_c) {
+                    for (int32_t in_c = 0; in_c < D; ++in_c) {
+                        w_re[((size_t)part * D + out_c) * D + in_c] =
+                            w_raw[(size_t)out_c * 3 * D + (size_t)part * D + in_c];
+                    }
+                }
+            }
+            return w_re;
+        });
+        uploads.emplace_back(out.b, [vb] { return view_to_f32(*vb); });
         return true;
     };
     auto reg_scores = [&](const std::string & pfx, PrunerScoresW & out) -> bool {
@@ -745,18 +760,15 @@ MgPruner * mg_pruner_create(const MgPrunerConfig * cfg, const MgTensorView * ten
         const MgTensorView * vrw = get_req(pfx + "right.weight");
         const MgTensorView * vrb = get_req(pfx + "right.bias");
         if (!vlw || !vlb || !vrw || !vrb) return false;
-        auto lw = view_to_f32(*vlw), rw = view_to_f32(*vrw);
-        auto lb = view_to_f32(*vlb), rb = view_to_f32(*vrb);
-        std::vector<float> fw; fw.reserve(lw.size() + rw.size());
-        fw.insert(fw.end(), lw.begin(), lw.end());
-        fw.insert(fw.end(), rw.begin(), rw.end());
-        std::vector<float> fb; fb.reserve(lb.size() + rb.size());
-        fb.insert(fb.end(), lb.begin(), lb.end());
-        fb.insert(fb.end(), rb.begin(), rb.end());
+        auto both = [](const MgTensorView * l, const MgTensorView * r) {
+            auto out = view_to_f32(*l), right = view_to_f32(*r);
+            out.insert(out.end(), right.begin(), right.end());
+            return out;
+        };
         out.factor_w = new_pruner_2d(D, 2 * R);
         out.factor_b = ggml_new_tensor_1d(p->weight_ctx, GGML_TYPE_F32, 2 * R);
-        uploads.emplace_back(out.factor_w, std::move(fw));
-        uploads.emplace_back(out.factor_b, std::move(fb));
+        uploads.emplace_back(out.factor_w, [=] { return both(vlw, vrw); });
+        uploads.emplace_back(out.factor_b, [=] { return both(vlb, vrb); });
         return true;
     };
 
@@ -767,8 +779,8 @@ MgPruner * mg_pruner_create(const MgPrunerConfig * cfg, const MgTensorView * ten
         !reg_scores("", p->final_scores)) {
         delete p; return nullptr;
     }
-    p->edge_norm_w_host = view_to_f32(*get_req("edge_norm.weight"));
-    p->edge_norm_b_host = view_to_f32(*get_req("edge_norm.bias"));
+    p->edge_norm_w_host = view_to_host(*get_req("edge_norm.weight"));
+    p->edge_norm_b_host = view_to_host(*get_req("edge_norm.bias"));
 
     if (p->has_word_emb) {
         p->word_proj_w = reg_2d("word_proj.weight");
@@ -782,8 +794,8 @@ MgPruner * mg_pruner_create(const MgPrunerConfig * cfg, const MgTensorView * ten
             !reg_scores("inter_", p->inter_scores)) {
             delete p; return nullptr;
         }
-        p->cond_proj_w_host = view_to_f32(*get_req("cond_proj.weight"));
-        p->cond_proj_b_host = view_to_f32(*get_req("cond_proj.bias"));
+        p->cond_proj_w_host = view_to_host(*get_req("cond_proj.weight"));
+        p->cond_proj_b_host = view_to_host(*get_req("cond_proj.bias"));
     }
     p->enc_layers.resize(cfg->layers);
     for (int i = 0; i < cfg->layers; ++i) {
@@ -814,8 +826,8 @@ MgPruner * mg_pruner_create(const MgPrunerConfig * cfg, const MgTensorView * ten
                 !reg_lin(n + "linear2", sl.fc2)) {
                 delete p; return nullptr;
             }
-            sl.rel_emb = view_to_f32(*v_rel);
-            sl.marg_scale = view_to_f32(*v_ms);
+            sl.rel_emb = view_to_host(*v_rel);
+            sl.marg_scale = view_to_host(*v_ms);
         }
     }
 
@@ -825,7 +837,8 @@ MgPruner * mg_pruner_create(const MgPrunerConfig * cfg, const MgTensorView * ten
         delete p; return nullptr;
     }
     for (auto & kv : uploads) {
-        upload_tensor_f32(kv.first, kv.second.data());
+        const auto values = kv.second();
+        upload_tensor_f32(kv.first, values.data());
     }
     if (p->runner.is_cpu) {
         p->direct_cpu = true;
@@ -836,7 +849,8 @@ MgPruner * mg_pruner_create(const MgPrunerConfig * cfg, const MgTensorView * ten
                 ggml_tensor * t = kv.first;
                 if (t && t->type == GGML_TYPE_F32 && ggml_n_dims(t) == 2 && t->ne[0] > 0 && t->ne[1] > 0) {
                     mitsume_cpu::PackedF32Mat pm;
-                    pm.pack_nxk_f32(kv.second.data(), (int32_t)t->ne[1], (int32_t)t->ne[0]);
+                    const auto values = kv.second();
+                    pm.pack_nxk_f32(values.data(), (int32_t)t->ne[1], (int32_t)t->ne[0]);
                     p->packed_w.emplace(t, std::move(pm));
                 }
             }

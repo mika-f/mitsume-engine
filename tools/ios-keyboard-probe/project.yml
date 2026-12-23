@@ -1,0 +1,44 @@
+# Measures the engine inside a real iOS keyboard extension. See README.md.
+name: MitsumeProbe
+options:
+  bundleIdPrefix: cat.natsuneko.mitsume-probe
+  deploymentTarget: { iOS: "26.0" }
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_STYLE: Automatic
+    # Set DEVELOPMENT_TEAM on the command line of xcodebuild to run on a device.
+    TARGETED_DEVICE_FAMILY: "1"
+    ARCHS: arm64
+    SWIFT_OBJC_BRIDGING_HEADER: Shared/Bridging.h
+    # The archive by its path: with -l the linker would take the dylib beside it.
+    OTHER_LDFLAGS: [$(MITSUME_LIB), "-lc++", "-framework", "Accelerate", "-framework", "Foundation"]
+    "MITSUME_LIB[sdk=iphoneos*]": $(SRCROOT)/../../target/iosdev/aarch64-apple-ios/release/libmitsume_ggml.a
+    "MITSUME_LIB[sdk=iphonesimulator*]": $(SRCROOT)/../../target/iossim/aarch64-apple-ios-sim/release/libmitsume_ggml.a
+targets:
+  MitsumeProbe:
+    type: application
+    platform: iOS
+    sources: [App, Shared]
+    dependencies: [{ target: ProbeKeyboard }]
+    info:
+      path: build/App-Info.plist
+      properties: { UILaunchScreen: {}, CFBundleDisplayName: Mitsume Probe }
+    settings: { base: { PRODUCT_BUNDLE_IDENTIFIER: cat.natsuneko.mitsume-probe } }
+  ProbeKeyboard:
+    type: app-extension
+    platform: iOS
+    sources:
+      - Keyboard
+      - Shared
+      - { path: ../../crates/mitsume-ggml/tests/data/nano_live.tsv, buildPhase: resources }
+      - { path: build/model, type: folder, buildPhase: resources, optional: true }
+    info:
+      path: build/Keyboard-Info.plist
+      properties:
+        CFBundleDisplayName: Mitsume Probe
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.keyboard-service
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).KeyboardViewController
+          NSExtensionAttributes: { IsASCIICapable: false, PrefersRightToLeft: false, PrimaryLanguage: ja, RequestsOpenAccess: false }
+    settings: { base: { PRODUCT_BUNDLE_IDENTIFIER: cat.natsuneko.mitsume-probe.keyboard } }

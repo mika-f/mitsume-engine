@@ -48,6 +48,13 @@ fn main() {
             .arg(format!("-DCMAKE_OSX_SYSROOT={}", if simulator { "iphonesimulator" } else { "iphoneos" }))
             .arg(format!("-DCMAKE_OSX_DEPLOYMENT_TARGET={version}"));
     }
+    if target_os == "windows" && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // The C runtime Rust links: a mix of the static and the DLL one does not link.
+        let features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+        let is_static = features.split(',').any(|f| f == "crt-static");
+        let runtime = if is_static { "MultiThreaded" } else { "MultiThreadedDLL" };
+        cfg.arg(format!("-DCMAKE_MSVC_RUNTIME_LIBRARY={runtime}"));
+    }
     if Command::new("ninja").arg("--version").output().is_ok() {
         cfg.arg("-G").arg("Ninja");
     }
@@ -140,5 +147,8 @@ fn main() {
         println!("cargo:rustc-link-lib=stdc++");
         println!("cargo:rustc-link-lib=m");
         println!("cargo:rustc-link-lib=pthread");
+    } else if target_os == "windows" {
+        // ggml-cpu reads the CPU's name from the registry.
+        println!("cargo:rustc-link-lib=advapi32");
     }
 }

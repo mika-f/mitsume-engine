@@ -12,9 +12,10 @@ set(GGML_STATIC ON CACHE BOOL "" FORCE)
 set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
-if(IOS)
-    # Built on a Mac for another CPU: the A13, the oldest one in an iPhone that runs iOS 26 (iPads with an A12 have no
-    # dotprod and would crash). KleidiAI picks i8mm and SME2 kernels at run time.
+if(IOS OR ANDROID)
+    # Built on a computer for another CPU: the A13, the oldest one in an iPhone that runs iOS 26 (iPads with an A12 have
+    # no dotprod and would crash). An Android phone may have no dotprod or fp16 either: the caller has to check before it
+    # calls anything here. KleidiAI picks i8mm and SME2 kernels at run time.
     set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
     set(GGML_CPU_ARM_ARCH "armv8.2-a+dotprod+fp16" CACHE STRING "" FORCE)
 else()
@@ -48,6 +49,9 @@ target_link_libraries(mitsume_ggml_bridge PUBLIC ggml)
 if(IOS)
     # Without it clang targets a CPU with no dotprod, and cpu_kernels.hpp falls back to slower, differently rounding code.
     target_compile_options(mitsume_ggml_bridge PRIVATE -mcpu=apple-a13)
+elseif(ANDROID)
+    # The same, for the CPUs that GGML_CPU_ARM_ARCH names.
+    target_compile_options(mitsume_ggml_bridge PRIVATE -march=armv8.2-a+dotprod+fp16)
 endif()
 if(TARGET kleidiai)
     target_link_libraries(mitsume_ggml_bridge PRIVATE kleidiai)

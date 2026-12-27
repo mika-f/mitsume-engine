@@ -19,6 +19,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MITSUME_GGML_CUDA");
     println!("cargo:rerun-if-env-changed=MITSUME_GGML_VULKAN");
     println!("cargo:rerun-if-env-changed=IPHONEOS_DEPLOYMENT_TARGET");
+    println!("cargo:rerun-if-env-changed=ANDROID_NDK_HOME");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let enable_metal = env::var("CARGO_FEATURE_METAL").is_ok()
@@ -47,6 +48,14 @@ fn main() {
             .arg("-DCMAKE_OSX_ARCHITECTURES=arm64")
             .arg(format!("-DCMAKE_OSX_SYSROOT={}", if simulator { "iphonesimulator" } else { "iphoneos" }))
             .arg(format!("-DCMAKE_OSX_DEPLOYMENT_TARGET={version}"));
+    }
+    if target_os == "android" {
+        let ndk = env::var("ANDROID_NDK_HOME").expect("set ANDROID_NDK_HOME to the directory of the Android NDK");
+        let toolchain = PathBuf::from(ndk).join("build/cmake/android.toolchain.cmake");
+        assert!(toolchain.is_file(), "no Android NDK in ANDROID_NDK_HOME: {} is missing", toolchain.display());
+        cfg.arg(format!("-DCMAKE_TOOLCHAIN_FILE={}", toolchain.display()))
+            .arg("-DANDROID_ABI=arm64-v8a")
+            .arg("-DANDROID_PLATFORM=android-35");
     }
     if target_os == "windows" && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         // The C runtime Rust links: a mix of the static and the DLL one does not link.
@@ -147,6 +156,11 @@ fn main() {
         println!("cargo:rustc-link-lib=stdc++");
         println!("cargo:rustc-link-lib=m");
         println!("cargo:rustc-link-lib=pthread");
+    } else if target_os == "android" {
+        // The static one, so that an app needs no libc++_shared.so. The NDK's linker knows where it is; as `static=` rustc
+        // would want its directory, which has a static libc too.
+        println!("cargo:rustc-link-lib=c++_static");
+        println!("cargo:rustc-link-lib=c++abi");
     } else if target_os == "windows" {
         // ggml-cpu reads the CPU's name from the registry.
         println!("cargo:rustc-link-lib=advapi32");

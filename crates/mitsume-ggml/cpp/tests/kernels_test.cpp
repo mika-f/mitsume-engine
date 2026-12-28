@@ -8,6 +8,9 @@
 #include "cpu_kernels.hpp"
 
 #include <cstdio>
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
 #endif
@@ -180,6 +183,22 @@ int main() {
 #endif
         ++cases;
     }
+#if defined(__linux__)
+    // The workers can be named to the system, from the moment there is a pool.
+    int32_t ids[32];
+    const int32_t n_ids = global_cpu_pool().worker_ids(ids, 32);
+    bool right = n_ids == global_cpu_pool().n_threads - 1;
+    for (int32_t i = 0; i < n_ids; ++i) {
+        char dir[64];
+        std::snprintf(dir, sizeof dir, "/proc/self/task/%d", ids[i]);
+        right = right && ids[i] != (int32_t)getpid() && access(dir, F_OK) == 0;
+        for (int32_t j = 0; j < i; ++j) right = right && ids[i] != ids[j];
+    }
+    if (!right) {
+        std::printf("FAILED worker ids\n");
+        ++failures;
+    }
+#endif
     std::printf("%s: %d cases, %d with i8mm, %d failures\n", failures ? "FAILED" : "ok", cases, i8mm_cases, failures);
     return failures != 0;
 }

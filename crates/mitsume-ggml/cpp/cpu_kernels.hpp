@@ -27,6 +27,10 @@
 #if defined(__aarch64__) && defined(__linux__)
 #include <sys/auxv.h>
 #endif
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -246,6 +250,24 @@ struct FastThreadPool {
     // the epoch cache line that idle workers are polling.
     alignas(64) std::atomic<int> remaining{0};
 
+    /// What the system calls the workers. Only on Linux and Android; 0 until a worker has started.
+    std::atomic<int32_t> system_ids[32] = {};
+
+    /// Writes the ids of up to `cap` workers and returns how many. Waits for those that are only starting.
+    int32_t worker_ids(int32_t * out, int32_t cap) const {
+#if defined(__linux__)
+        const int32_t n = std::min<int32_t>(n_threads - 1, cap);
+        for (int32_t i = 0; i < n; ++i) {
+            while ((out[i] = system_ids[i + 1].load(std::memory_order_acquire)) == 0) std::this_thread::yield();
+        }
+        return n;
+#else
+        (void)out;
+        (void)cap;
+        return 0;
+#endif
+    }
+
     static inline bool & tls_in_dispatch() {
         static thread_local bool flag = false;
         return flag;
@@ -282,6 +304,9 @@ struct FastThreadPool {
 
     void worker_loop(int tid) {
         tls_in_dispatch() = true;
+#if defined(__linux__)
+        system_ids[tid].store((int32_t)syscall(SYS_gettid), std::memory_order_release);
+#endif
         uint64_t seen = 0;
         for (;;) {
             // Active spin (~300us) keeps workers hot across consecutive layer ops within one IME conversion

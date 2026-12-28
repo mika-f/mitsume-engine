@@ -877,6 +877,16 @@ MgPruner * mg_pruner_create(const MgPrunerConfig * cfg, const MgTensorView * ten
 
 void mg_pruner_destroy(MgPruner * p) { delete p; }
 
+int32_t mg_cpu_worker_threads(int32_t * out, int32_t cap) {
+#if defined(__linux__)
+    return mitsume_cpu::global_cpu_pool().worker_ids(out, cap);
+#else
+    (void)out;
+    (void)cap;
+    return 0;
+#endif
+}
+
 const char * mg_pruner_backend_name(const MgPruner * p) {
     return p ? p->runner.name.c_str() : "none";
 }

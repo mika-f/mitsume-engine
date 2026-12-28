@@ -94,6 +94,10 @@ MgPruner * mg_pruner_create(
 );
 
 void mg_pruner_destroy(MgPruner * p);
+
+/// Writes the system's ids of the threads that the CPU kernels share beside the calling one, up to `cap`, and returns
+/// how many. Makes the pool if there is none yet. None but on Linux and Android.
+int32_t mg_cpu_worker_threads(int32_t * out, int32_t cap);
 const char * mg_pruner_backend_name(const MgPruner * p);
 
 /// Runs lower encoder + edge features + optional intermediate head.

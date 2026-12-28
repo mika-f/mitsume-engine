@@ -96,6 +96,7 @@ extern "C" {
         err_cap: usize,
     ) -> *mut MgPruner;
     fn mg_pruner_destroy(p: *mut MgPruner);
+    fn mg_cpu_worker_threads(out: *mut i32, cap: i32) -> i32;
     fn mg_pruner_backend_name(p: *const MgPruner) -> *const libc::c_char;
     fn mg_pruner_lower(
         p: *mut MgPruner,
@@ -305,6 +306,15 @@ pub struct GgmlPruner {
 }
 
 unsafe impl Send for GgmlPruner {}
+
+/// The system's ids of the threads that the CPU kernels share beside the one that converts, to tell the system about
+/// them. To be asked after a conversion: it makes the pool if there is none yet. None but on Linux and Android.
+pub fn cpu_worker_threads() -> Vec<i32> {
+    let mut ids = [0i32; 32];
+    // SAFETY: the call writes at most as many ids as there is room for.
+    let n = unsafe { mg_cpu_worker_threads(ids.as_mut_ptr(), ids.len() as i32) };
+    ids[..n as usize].to_vec()
+}
 
 impl Drop for GgmlPruner {
     fn drop(&mut self) {

@@ -263,8 +263,14 @@ struct DirectSme2CharLM {
             }
         }
 
-        // Pack all layer weights + output vocab head ([out_vocab, emb_dim], always lossless F16/F32/BF16)
-        emb_head.pack_nxk_f32(emb_f32.data(), (size_t)out_vocab, (size_t)emb_dim, use_sme2, false);
+        // Pack all layer weights + output vocab head ([out_vocab, emb_dim], lossless F16/F32/BF16). On Android the head
+        // is INT8 too if the layers are: in FP32 it took half of the time on a Pixel 9a, and AJIMEE-Bench loses nothing.
+#if defined(__ANDROID__)
+        const bool head_int8 = use_int8;
+#else
+        const bool head_int8 = false;
+#endif
+        emb_head.pack_nxk_f32(emb_f32.data(), (size_t)out_vocab, (size_t)emb_dim, use_sme2, head_int8);
         emb_f16.resize(emb_f32.size());
         ggml_fp32_to_fp16_row(emb_f32.data(), emb_f16.data(), (int64_t)emb_f32.size());
         emb_f32 = PageVec<float>(); // `= {}` would keep the memory

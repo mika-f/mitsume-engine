@@ -195,11 +195,19 @@ inline const CpuFeatures & cpu_features() {
 
 // ---------- Low-latency persistent cross-platform threadpool ----------
 
+/// How many threads the options of a model ask for; 0 if they leave it open. The pool is made once in a process, when a
+/// kernel first needs it, so only what was asked for by then counts.
+inline std::atomic<int> & pool_requested_threads() {
+    static std::atomic<int> n{0};
+    return n;
+}
+
 inline int pool_default_threads() {
     if (const char * v = std::getenv("MITSUME_GGML_THREADS")) {
         int req = std::atoi(v);
         if (req > 0) return std::min(req, 32);
     }
+    if (const int req = pool_requested_threads().load(); req > 0) return std::min(req, 32);
     int hw = (int)std::thread::hardware_concurrency();
     if (hw <= 1) return 1;
     // Match P-core / physical core count on modern desktop/laptop CPUs (up to 8 threads for low barrier overhead)
@@ -925,6 +933,102 @@ MITSUME_TARGET_AVX2 static inline void sgemm_nn_range_avx2(
 
 #endif // __x86_64__
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+/// Rows `m0..m1` of `C = alpha * A * B^T + beta * C`: four rows of A with four of B at once, 16 sums in registers.
+inline void sgemm_nt_range_neon(
+    int32_t m0, int32_t m1, int32_t N, int32_t K,
+    float alpha, const float * A, int32_t lda, const float * B, int32_t ldb,
+    float beta, float * C, int32_t ldc
+) {
+    const auto store = [&](int32_t m, int32_t n, float sum) {
+        float & dst = C[(size_t)m * ldc + n];
+        dst = (beta == 0.0f) ? alpha * sum : alpha * sum + beta * dst;
+    };
+    const auto block = [&](int32_t m, int32_t n, auto rows, auto cols) {
+        constexpr int R = decltype(rows)::value, S = decltype(cols)::value;
+        float32x4_t sum[R][S];
+        for (int r = 0; r < R; ++r) for (int c = 0; c < S; ++c) sum[r][c] = vdupq_n_f32(0.0f);
+        int32_t k = 0;
+        for (; k + 4 <= K; k += 4) {
+            float32x4_t a[R];
+            for (int r = 0; r < R; ++r) a[r] = vld1q_f32(A + (size_t)(m + r) * lda + k);
+            for (int c = 0; c < S; ++c) {
+                const float32x4_t b = vld1q_f32(B + (size_t)(n + c) * ldb + k);
+                for (int r = 0; r < R; ++r) sum[r][c] = vfmaq_f32(sum[r][c], a[r], b);
+            }
+        }
+        for (int r = 0; r < R; ++r) {
+            for (int c = 0; c < S; ++c) {
+                float s = vaddvq_f32(sum[r][c]);
+                for (int32_t i = k; i < K; ++i) s += A[(size_t)(m + r) * lda + i] * B[(size_t)(n + c) * ldb + i];
+                store(m + r, n + c, s);
+            }
+        }
+    };
+    using One = std::integral_constant<int, 1>;
+    using Four = std::integral_constant<int, 4>;
+    int32_t m = m0;
+    for (; m + 4 <= m1; m += 4) {
+        int32_t n = 0;
+        for (; n + 4 <= N; n += 4) block(m, n, Four{}, Four{});
+        for (; n < N; ++n) block(m, n, Four{}, One{});
+    }
+    for (; m < m1; ++m) {
+        int32_t n = 0;
+        for (; n + 4 <= N; n += 4) block(m, n, One{}, Four{});
+        for (; n < N; ++n) block(m, n, One{}, One{});
+    }
+}
+
+/// Rows `m0..m1` of `C = alpha * A * B + beta * C`: four rows and 16 columns of C at once.
+inline void sgemm_nn_range_neon(
+    int32_t m0, int32_t m1, int32_t N, int32_t K,
+    float alpha, const float * A, int32_t lda, const float * B, int32_t ldb,
+    float beta, float * C, int32_t ldc
+) {
+    const auto wide = [&](int32_t m, int32_t n, auto rows) {
+        constexpr int R = decltype(rows)::value;
+        float32x4_t sum[R][4];
+        for (int r = 0; r < R; ++r) for (int q = 0; q < 4; ++q) sum[r][q] = vdupq_n_f32(0.0f);
+        for (int32_t k = 0; k < K; ++k) {
+            const float * bk = B + (size_t)k * ldb + n;
+            const float32x4_t b0 = vld1q_f32(bk), b1 = vld1q_f32(bk + 4), b2 = vld1q_f32(bk + 8), b3 = vld1q_f32(bk + 12);
+            for (int r = 0; r < R; ++r) {
+                const float a = A[(size_t)(m + r) * lda + k];
+                sum[r][0] = vfmaq_n_f32(sum[r][0], b0, a);
+                sum[r][1] = vfmaq_n_f32(sum[r][1], b1, a);
+                sum[r][2] = vfmaq_n_f32(sum[r][2], b2, a);
+                sum[r][3] = vfmaq_n_f32(sum[r][3], b3, a);
+            }
+        }
+        for (int r = 0; r < R; ++r) {
+            float * dst = C + (size_t)(m + r) * ldc + n;
+            for (int q = 0; q < 4; ++q) {
+                float32x4_t v = vmulq_n_f32(sum[r][q], alpha);
+                if (beta != 0.0f) v = vfmaq_n_f32(v, vld1q_f32(dst + q * 4), beta);
+                vst1q_f32(dst + q * 4, v);
+            }
+        }
+    };
+    const auto narrow = [&](int32_t m, int32_t n) {
+        float sum = 0.0f;
+        for (int32_t k = 0; k < K; ++k) sum += A[(size_t)m * lda + k] * B[(size_t)k * ldb + n];
+        float & dst = C[(size_t)m * ldc + n];
+        dst = (beta == 0.0f) ? alpha * sum : alpha * sum + beta * dst;
+    };
+    int32_t m = m0;
+    for (; m < m1; m += (m + 4 <= m1) ? 4 : 1) {
+        const bool four = m + 4 <= m1;
+        int32_t n = 0;
+        for (; n + 16 <= N; n += 16) {
+            if (four) wide(m, n, std::integral_constant<int, 4>{});
+            else wide(m, n, std::integral_constant<int, 1>{});
+        }
+        for (; n < N; ++n) for (int32_t r = 0; r < (four ? 4 : 1); ++r) narrow(m + r, n);
+    }
+}
+#endif
+
 // ---------- Portable F32 SGEMM wrappers ----------
 
 inline void cpu_sgemm_nt(
@@ -957,6 +1061,10 @@ inline void cpu_sgemm_nt(
             dst = (beta == 0.0f) ? alpha * s : alpha * s + beta * dst;
         }
     }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    parallel_for_range(M, ((int64_t)M * N * K >= 131072) ? 8 : M + 1, [&](int32_t m0, int32_t m1) {
+        sgemm_nt_range_neon(m0, m1, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
+    }, 4);
 #else
     parallel_for_range(M, ((int64_t)M * N * K >= 131072) ? 8 : M + 1, [&](int32_t m0, int32_t m1) {
         for (int32_t m = m0; m < m1; ++m) {
@@ -965,18 +1073,7 @@ inline void cpu_sgemm_nt(
             for (int32_t n = 0; n < N; ++n) {
                 const float * bn = B + (size_t)n * ldb;
                 float s = 0.0f;
-#if defined(__aarch64__) || defined(_M_ARM64)
-                float32x4_t v0 = vdupq_n_f32(0.0f), v1 = vdupq_n_f32(0.0f);
-                int32_t k = 0;
-                for (; k + 8 <= K; k += 8) {
-                    v0 = vfmaq_f32(v0, vld1q_f32(am + k), vld1q_f32(bn + k));
-                    v1 = vfmaq_f32(v1, vld1q_f32(am + k + 4), vld1q_f32(bn + k + 4));
-                }
-                s = vaddvq_f32(vaddq_f32(v0, v1));
-                for (; k < K; ++k) s += am[k] * bn[k];
-#else
                 for (int32_t k = 0; k < K; ++k) s += am[k] * bn[k];
-#endif
                 cm[n] = (beta == 0.0f) ? alpha * s : alpha * s + beta * cm[n];
             }
         }
@@ -1015,6 +1112,10 @@ inline void cpu_sgemm_nn(
             for (int32_t n = 0; n < N; ++n) cm[n] += av * bk[n];
         }
     }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    parallel_for_range(M, ((int64_t)M * N * K >= 131072) ? 8 : M + 1, [&](int32_t m0, int32_t m1) {
+        sgemm_nn_range_neon(m0, m1, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
+    }, 4);
 #else
     parallel_for_range(M, ((int64_t)M * N * K >= 131072) ? 8 : M + 1, [&](int32_t m0, int32_t m1) {
         for (int32_t m = m0; m < m1; ++m) {
@@ -1060,6 +1161,8 @@ MITSUME_TARGET_AVX2 static inline void store_packed_row(
     }
 }
 
+#endif // __x86_64__
+
 // Assign whole 6x16 microtiles, never pieces of a reduction. Wide LM weights
 // stay partitioned by column, while narrow Pruner matrices also split M.
 template <typename Fn>
@@ -1088,6 +1191,26 @@ inline void parallel_packed_tiles(int32_t M, int32_t N, int32_t K, int32_t n_til
             const int32_t m0 = b0 * 6;
             fn(m0, std::min(M, b1 * 6) - m0, 0, n_tiles);
         }, 1);
+    }
+}
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+/// Writes the sums of one row of a tile, `n_cnt` of the 16.
+static inline void store_tile_neon(float * dst, int32_t n_cnt, float32x4_t * acc, const float * bias, float beta) {
+    if (n_cnt == 16) {
+        for (int q = 0; q < 4; ++q) {
+            float32x4_t v = acc[q];
+            if (bias) v = vaddq_f32(v, vld1q_f32(bias + q * 4));
+            if (beta != 0.0f) v = vaddq_f32(v, vld1q_f32(dst + q * 4));
+            vst1q_f32(dst + q * 4, v);
+        }
+        return;
+    }
+    float tmp[16];
+    for (int q = 0; q < 4; ++q) vst1q_f32(tmp + q * 4, acc[q]);
+    for (int32_t c = 0; c < n_cnt; ++c) {
+        const float val = tmp[c] + (bias ? bias[c] : 0.0f);
+        dst[c] = (beta != 0.0f) ? (dst[c] + val) : val;
     }
 }
 #endif
@@ -1228,7 +1351,55 @@ struct PackedF32Mat {
     }
 #endif
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+    /// `R` rows at once: 16 of the 32 vector registers hold the sums of four.
+    template <int R>
+    static inline void matmul_rows_neon(
+        const float * a, const float * bp, int32_t K, int32_t n_cnt, const float * bias, float beta,
+        float * dst, int32_t ldc
+    ) {
+        float32x4_t acc[R][4];
+        for (int r = 0; r < R; ++r) for (int q = 0; q < 4; ++q) acc[r][q] = vdupq_n_f32(0.0f);
+        for (int32_t k = 0; k < K; ++k, bp += 16) {
+            const float32x4_t b0 = vld1q_f32(bp), b1 = vld1q_f32(bp + 4);
+            const float32x4_t b2 = vld1q_f32(bp + 8), b3 = vld1q_f32(bp + 12);
+            for (int r = 0; r < R; ++r) {
+                const float v = a[(size_t)r * K + k];
+                acc[r][0] = vfmaq_n_f32(acc[r][0], b0, v);
+                acc[r][1] = vfmaq_n_f32(acc[r][1], b1, v);
+                acc[r][2] = vfmaq_n_f32(acc[r][2], b2, v);
+                acc[r][3] = vfmaq_n_f32(acc[r][3], b3, v);
+            }
+        }
+        for (int r = 0; r < R; ++r) store_tile_neon(dst + (size_t)r * ldc, n_cnt, acc[r], bias, beta);
+    }
+
+    void matmul_tiles_neon(
+        const float * A, int32_t M, int32_t t0, int32_t t1, const float * bias, float beta, float * C, int32_t ldc
+    ) const {
+        for (int32_t t = t0; t < t1; ++t) {
+            const int32_t n_base = t * 16;
+            const int32_t n_cnt = std::min(16, N - n_base);
+            const float * bp = panels.data() + (size_t)t * (size_t)K * 16;
+            const float * b = bias ? bias + n_base : nullptr;
+            int32_t m = 0;
+            for (; m + 4 <= M; m += 4) {
+                matmul_rows_neon<4>(A + (size_t)m * K, bp, K, n_cnt, b, beta, C + (size_t)m * ldc + n_base, ldc);
+            }
+            for (; m < M; ++m) {
+                matmul_rows_neon<1>(A + (size_t)m * K, bp, K, n_cnt, b, beta, C + (size_t)m * ldc + n_base, ldc);
+            }
+        }
+    }
+#endif
+
     void matmul(const float * A, int32_t M, const float * bias, float beta, float * C, int32_t ldc) const {
+#if defined(__aarch64__) || defined(_M_ARM64)
+        parallel_packed_tiles(M, N, K, n_tiles, [&](int32_t m0, int32_t rows, int32_t t0, int32_t t1) {
+            matmul_tiles_neon(A + (size_t)m0 * K, rows, t0, t1, bias, beta, C + (size_t)m0 * ldc, ldc);
+        });
+        return;
+#endif
 #if defined(__x86_64__) || defined(_M_X64)
         if (cpu_features().avx2_fma) {
             parallel_packed_tiles(M, N, K, n_tiles, [&](int32_t m0, int32_t rows, int32_t t0, int32_t t1) {
@@ -1569,6 +1740,36 @@ MITSUME_TARGET_AVX2 inline void quantize_rows_q8_avx2(const float * A, int32_t M
 }
 #endif
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+/// The same numbers as `quantize_rows_q8_scalar`: FCVTNS rounds as nearbyintf does, halves to even.
+inline void quantize_rows_q8_neon(const float * A, int32_t M, int32_t K, ActBlockQ8 * out) {
+    const int32_t ng = K / 64;
+    for (int32_t m = 0; m < M; ++m) {
+        for (int32_t g = 0; g < ng; ++g) {
+            const float * x = A + (size_t)m * K + (size_t)g * 64;
+            ActBlockQ8 & dst = out[(size_t)m * ng + g];
+            float32x4_t top = vdupq_n_f32(0.0f);
+            for (int i = 0; i < 64; i += 4) top = vmaxq_f32(top, vabsq_f32(vld1q_f32(x + i)));
+            const float d = vmaxvq_f32(top) / 127.0f;
+            const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            dst.d = d;
+            for (int i = 0; i < 64; i += 16) {
+                int16x8_t half[2];
+                for (int h = 0; h < 2; ++h) {
+                    const float * p = x + i + h * 8;
+                    half[h] = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(p), id))),
+                                           vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(p + 4), id))));
+                }
+                int8x16_t q = vcombine_s8(vqmovn_s16(half[0]), vqmovn_s16(half[1]));
+                q = vmaxq_s8(q, vdupq_n_s8(-127));
+                vst1q_s8(dst.qs + i, q);
+                vst1q_u8(dst.qu + i, veorq_u8(vreinterpretq_u8_s8(q), vdupq_n_u8(0x80))); // + 128
+            }
+        }
+    }
+}
+#endif
+
 inline void quantize_rows_q8(const float * A, int32_t M, int32_t K, AlignedVec<ActBlockQ8> & out) {
     const int32_t ng = K / 64;
     out.resize((size_t)M * ng);
@@ -1584,7 +1785,11 @@ inline void quantize_rows_q8(const float * A, int32_t M, int32_t K, AlignedVec<A
         return;
     }
 #endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+    quantize_rows_q8_neon(A, M, K, out.data());
+#else
     quantize_rows_q8_scalar(A, M, K, out.data());
+#endif
 }
 
 struct PackedInt8Mat {
@@ -1871,6 +2076,65 @@ struct PackedInt8Mat {
         }
     }
 
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_FEATURE_DOTPROD)
+    /// `R` rows of the input at once. SDOT adds up four products for each of four outputs; the 64 of a group stay far
+    /// below what an int32 holds.
+    template <int R>
+    static inline void matmul_rows_neon(
+        const ActBlockQ8 * aq, const Int8Panel16x64 * tp, int32_t ng, int32_t n_cnt, float beta, float * dst, int32_t ldc
+    ) {
+        float32x4_t acc[R][4];
+        for (int r = 0; r < R; ++r) for (int q = 0; q < 4; ++q) acc[r][q] = vdupq_n_f32(0.0f);
+        for (int32_t g = 0; g < ng; ++g) {
+            const Int8Panel16x64 & p = tp[g];
+            int32x4_t sum[R][4];
+            for (int r = 0; r < R; ++r) for (int q = 0; q < 4; ++q) sum[r][q] = vdupq_n_s32(0);
+            const auto four = [&](int k4, const int8x16_t * a, auto lane) {
+                const int8x16_t w0 = vld1q_s8(p.q_lo + k4 * 32), w1 = vld1q_s8(p.q_lo + k4 * 32 + 16);
+                const int8x16_t w2 = vld1q_s8(p.q_hi + k4 * 32), w3 = vld1q_s8(p.q_hi + k4 * 32 + 16);
+                for (int r = 0; r < R; ++r) {
+                    sum[r][0] = vdotq_laneq_s32(sum[r][0], w0, a[r], decltype(lane)::value);
+                    sum[r][1] = vdotq_laneq_s32(sum[r][1], w1, a[r], decltype(lane)::value);
+                    sum[r][2] = vdotq_laneq_s32(sum[r][2], w2, a[r], decltype(lane)::value);
+                    sum[r][3] = vdotq_laneq_s32(sum[r][3], w3, a[r], decltype(lane)::value);
+                }
+            };
+            for (int k4 = 0; k4 < 16; k4 += 4) {
+                int8x16_t a[R];
+                for (int r = 0; r < R; ++r) a[r] = vld1q_s8(aq[(size_t)r * ng + g].qs + k4 * 4);
+                four(k4, a, std::integral_constant<int, 0>{});
+                four(k4 + 1, a, std::integral_constant<int, 1>{});
+                four(k4 + 2, a, std::integral_constant<int, 2>{});
+                four(k4 + 3, a, std::integral_constant<int, 3>{});
+            }
+            for (int r = 0; r < R; ++r) {
+                const float da = aq[(size_t)r * ng + g].d;
+                for (int q = 0; q < 4; ++q) {
+                    acc[r][q] = vfmaq_f32(acc[r][q], vcvtq_f32_s32(sum[r][q]), vmulq_n_f32(vld1q_f32(p.d + q * 4), da));
+                }
+            }
+        }
+        for (int r = 0; r < R; ++r) store_tile_neon(dst + (size_t)r * ldc, n_cnt, acc[r], nullptr, beta);
+    }
+
+    void matmul_tiles_neon(
+        const ActBlockQ8 * aq, int32_t M, int32_t t0, int32_t t1, float beta, float * C, int32_t ldc
+    ) const {
+        for (int32_t t = t0; t < t1; ++t) {
+            const int32_t n_base = t * 16;
+            const int32_t n_cnt = std::min(16, N - n_base);
+            const Int8Panel16x64 * tp = panels.data() + (size_t)t * ng;
+            int32_t m = 0;
+            for (; m + 4 <= M; m += 4) {
+                matmul_rows_neon<4>(aq + (size_t)m * ng, tp, ng, n_cnt, beta, C + (size_t)m * ldc + n_base, ldc);
+            }
+            for (; m < M; ++m) {
+                matmul_rows_neon<1>(aq + (size_t)m * ng, tp, ng, n_cnt, beta, C + (size_t)m * ldc + n_base, ldc);
+            }
+        }
+    }
+#endif
+
     void matmul_q8(const ActBlockQ8 * aq, int32_t M, float beta, float * C, int32_t ldc) const {
         auto run_tiles = [&](int32_t t0, int32_t t1) {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -1892,7 +2156,11 @@ struct PackedInt8Mat {
                 return;
             }
 #endif
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_FEATURE_DOTPROD)
+            matmul_tiles_neon(aq, M, t0, t1, beta, C, ldc);
+#else
             matmul_tiles_scalar(aq, M, t0, t1, beta, C, ldc);
+#endif
         };
         const int64_t work = (int64_t)M * N * K;
         if (work >= 65536 && n_tiles >= 4) {
@@ -1917,7 +2185,7 @@ struct PackedInt8Mat {
 #if defined(__ARM_FEATURE_DOTPROD)
         return "neon-sdot";
 #else
-        return "neon";
+        return "neon-scalar";
 #endif
 #else
         return "scalar";

@@ -218,6 +218,8 @@ pub enum QuantMode {
 pub struct RuntimeOptions {
     pub device: DeviceMode,
     pub lm_quant: QuantMode,
+    /// 0 leaves it open. Outside Apple's systems the CPU kernels of all models in the process share one pool. It is made
+    /// when it is first used, and keeps the number asked for last by then.
     pub n_threads: i32,
     pub use_lm: bool,
     pub use_rev: bool,

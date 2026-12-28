@@ -372,7 +372,7 @@ MgCharLM * mg_charlm_create(const MgCharLMConfig * cfg, const MgTensorView * ten
             (mitsume_cpu::cpu_features().avx2_fma &&
              (cfg->quant_mode == MG_QUANT_Q8_0 || cfg->quant_mode == MG_QUANT_F16))
 #elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__APPLE__)
-            // Only when CPU is asked for: the direct matmuls have no NEON kernels yet, so Auto keeps ggml's.
+            // Only when CPU is asked for: Auto keeps ggml's, which nobody has compared with these yet.
             (cfg->device_mode == MG_DEVICE_CPU &&
              (cfg->quant_mode == MG_QUANT_Q8_0 || cfg->quant_mode == MG_QUANT_F16))
 #else

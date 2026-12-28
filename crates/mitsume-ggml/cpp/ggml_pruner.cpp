@@ -562,6 +562,7 @@ MgPruner * mg_pruner_create(const MgPrunerConfig * cfg, const MgTensorView * ten
 
     auto * p = new MgPruner();
     p->cfg = *cfg;
+    if (cfg->n_threads > 0) mitsume_cpu::pool_requested_threads() = cfg->n_threads;
     p->runner.init(cfg->device_mode, cfg->n_threads, 2048);
 
     const int32_t D = cfg->d_model;
@@ -843,8 +844,13 @@ MgPruner * mg_pruner_create(const MgPrunerConfig * cfg, const MgTensorView * ten
     if (p->runner.is_cpu) {
         p->direct_cpu = true;
 #if !defined(__APPLE__)
-        if (mitsume_cpu::cpu_features().avx2_fma) {
-            // Pre-pack all 2D F32 Pruner weights into 6x16 AVX2+FMA panels once at load time (<1ms).
+#if defined(__aarch64__) || defined(_M_ARM64)
+        const bool packs = true; // For the NEON kernel.
+#else
+        const bool packs = mitsume_cpu::cpu_features().avx2_fma;
+#endif
+        if (packs) {
+            // Pre-pack all 2D F32 Pruner weights into panels of 16 outputs once at load time (<1ms).
             for (const auto & kv : uploads) {
                 ggml_tensor * t = kv.first;
                 if (t && t->type == GGML_TYPE_F32 && ggml_n_dims(t) == 2 && t->ne[0] > 0 && t->ne[1] > 0) {
@@ -854,7 +860,11 @@ MgPruner * mg_pruner_create(const MgPrunerConfig * cfg, const MgTensorView * ten
                     p->packed_w.emplace(t, std::move(pm));
                 }
             }
+#if defined(__aarch64__) || defined(_M_ARM64)
+            p->runner.name += "+direct(neon)";
+#else
             p->runner.name += "+direct(avx2)";
+#endif
         } else {
             p->runner.name += "+direct";
         }

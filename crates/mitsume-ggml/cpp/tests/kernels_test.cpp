@@ -8,6 +8,9 @@
 #include "cpu_kernels.hpp"
 
 #include <cstdio>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 #include <random>
 #include <vector>
 
@@ -33,7 +36,15 @@ int main() {
         for (float & x : v) x = dist(rng);
         return v;
     };
-    int cases = 0;
+    int cases = 0, i8mm_cases = 0;
+#if defined(__APPLE__)
+    // The models leave it alone there, but the kernel can be tested.
+    int apple = 0;
+    size_t size = sizeof apple;
+    const bool has_i8mm = sysctlbyname("hw.optional.arm.FEAT_I8MM", &apple, &size, nullptr, 0) == 0 && apple;
+#else
+    const bool has_i8mm = cpu_features().neon_i8mm;
+#endif
     // Tiles are 16 outputs wide and the kernels take several rows at once: sizes on both sides of either.
     for (int32_t N : {1, 15, 16, 17, 40, 256}) {
         for (int32_t K : {64, 128, 320}) {
@@ -67,7 +78,7 @@ int main() {
                     }
                     // INT8: the same integers, so nearly the same result as the scalar code.
                     PackedInt8Mat mat;
-                    mat.pack_nxk_f32(w.data(), N, K);
+                    mat.pack_nxk_f32(w.data(), N, K, false);
                     std::vector<ActBlockQ8> plain((size_t)M * (K / 64)), quick(plain.size());
                     std::memset((void *)plain.data(), 0, plain.size() * sizeof(ActBlockQ8));
                     std::memset((void *)quick.data(), 0, quick.size() * sizeof(ActBlockQ8));
@@ -82,10 +93,23 @@ int main() {
                     mat.matmul_tiles_neon(plain.data(), M, 0, mat.n_tiles, beta, got.data(), ldc);
                     std::snprintf(what, sizeof what, "int8 M=%d N=%d K=%d beta=%g", M, N, K, beta);
                     near(what, got, want, 1e-5f);
+#ifdef MITSUME_HAVE_I8MM_TARGET
+                    // The same integers again, so the very same floats as with SDOT.
+                    if (has_i8mm) {
+                        PackedInt8Mat pairs;
+                        pairs.pack_nxk_f32(w.data(), N, K, true);
+                        auto exact = start;
+                        pairs.matmul_tiles_i8mm(plain.data(), M, 0, pairs.n_tiles, beta, exact.data(), ldc);
+                        std::snprintf(what, sizeof what, "i8mm M=%d N=%d K=%d beta=%g", M, N, K, beta);
+                        near(what, exact, got, 0.0f);
+                        ++i8mm_cases;
+                    }
+#endif
                     // And by the way in that the models take.
                     AlignedVec<ActBlockQ8> act;
                     quantize_rows_q8(a.data(), M, K, act);
                     got = start;
+                    mat.pack_nxk_f32(w.data(), N, K);
                     mat.matmul_q8(act.data(), M, beta, got.data(), ldc);
                     near(what, got, want, 1e-5f);
                     ++cases;
@@ -140,13 +164,22 @@ int main() {
             ++failures;
         }
         PackedInt8Mat mat;
-        mat.pack_nxk_f32(flat.data(), 16, 64);
+        mat.pack_nxk_f32(flat.data(), 16, 64, false);
         std::vector<float> got(16 * 16), want(16 * 16);
         mat.matmul_tiles_scalar(plain.data(), 16, 0, 1, 0.0f, want.data(), 16);
         mat.matmul_tiles_neon(plain.data(), 16, 0, 1, 0.0f, got.data(), 16);
         near("int8 flat", got, want, 1e-4f);
+#ifdef MITSUME_HAVE_I8MM_TARGET
+        if (has_i8mm) {
+            std::vector<float> exact(16 * 16);
+            mat.pack_nxk_f32(flat.data(), 16, 64, true);
+            mat.matmul_tiles_i8mm(plain.data(), 16, 0, 1, 0.0f, exact.data(), 16);
+            near("i8mm flat", exact, got, 0.0f);
+            ++i8mm_cases;
+        }
+#endif
         ++cases;
     }
-    std::printf("%s: %d cases, %d failures\n", failures ? "FAILED" : "ok", cases, failures);
+    std::printf("%s: %d cases, %d with i8mm, %d failures\n", failures ? "FAILED" : "ok", cases, i8mm_cases, failures);
     return failures != 0;
 }

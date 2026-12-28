@@ -24,6 +24,9 @@
 #if defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
 #endif
+#if defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
+#endif
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -104,6 +107,7 @@ struct CpuFeatures {
     bool avx_vnni = false;      // VEX-encoded AVX-VNNI (Intel 12th+/Core Ultra, AMD Zen5)
     bool avx512_vnni = false;   // EVEX-encoded AVX-512F+BW+VL+VNNI (Ice Lake+, AMD Zen4+)
     bool neon_dotprod = false;
+    bool neon_i8mm = false;     // SMMLA (Armv8.6). Asked of Linux and Android only.
 };
 
 inline const CpuFeatures & cpu_features() {
@@ -167,11 +171,19 @@ inline const CpuFeatures & cpu_features() {
         }
 #elif defined(__ARM_FEATURE_DOTPROD)
         out.neon_dotprod = true;
+#if defined(__aarch64__) && defined(__linux__)
+        out.neon_i8mm = (getauxval(AT_HWCAP2) & (1ul << 13)) != 0; // HWCAP2_I8MM
+#endif
 #endif
         return out;
     }();
     return f;
 }
+
+#if defined(__aarch64__) && defined(__clang__) && defined(__ARM_FEATURE_DOTPROD)
+#define MITSUME_HAVE_I8MM_TARGET 1
+#define MITSUME_TARGET_I8MM __attribute__((target("i8mm")))
+#endif
 
 #if (defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER)
 #define MITSUME_TARGET_AVX2 __attribute__((target("avx2,fma")))
@@ -1798,8 +1810,18 @@ struct PackedInt8Mat {
     int32_t ng = 0;      // K / 64
     int32_t n_tiles = 0; // ceil(N / 16)
     AlignedVec<Int8Panel16x64> panels; // [n_tiles, ng]
+    /// The weights lie in the order of SMMLA, eight of an output in a row and not four. Only its kernel can read them.
+    bool for_i8mm = false;
 
     void pack_nxk_f32(const float * w_nxk, int32_t n_rows, int32_t k_cols) {
+        pack_nxk_f32(w_nxk, n_rows, k_cols, cpu_features().neon_i8mm);
+    }
+
+    void pack_nxk_f32(const float * w_nxk, int32_t n_rows, int32_t k_cols, bool i8mm) {
+#ifndef MITSUME_HAVE_I8MM_TARGET
+        i8mm = false;
+#endif
+        for_i8mm = i8mm;
         N = n_rows;
         K = k_cols;
         ng = K / 64;
@@ -1826,7 +1848,7 @@ struct PackedInt8Mat {
                     int8_t * qbuf = (r < 8) ? p.q_lo : p.q_hi;
                     const int rr = r & 7;
                     for (int k4 = 0; k4 < 16; ++k4) {
-                        int8_t * dst4 = qbuf + k4 * 32 + rr * 4;
+                        int8_t * dst4 = qbuf + (i8mm ? (k4 / 2) * 64 + rr * 8 + (k4 % 2) * 4 : k4 * 32 + rr * 4);
                         for (int j = 0; j < 4; ++j) {
                             int v = (int)std::nearbyintf(src[k4 * 4 + j] * id);
                             v = std::max(-127, std::min(127, v));
@@ -2135,6 +2157,69 @@ struct PackedInt8Mat {
     }
 #endif
 
+#ifdef MITSUME_HAVE_I8MM_TARGET
+    /// `P` pairs of rows at once. SMMLA multiplies the eight inputs of two rows with the weights of two outputs. With
+    /// `odd`, the one pair has only its first row.
+    template <int P>
+    MITSUME_TARGET_I8MM static inline void matmul_pairs_i8mm(
+        const ActBlockQ8 * aq, const Int8Panel16x64 * tp, int32_t ng, int32_t n_cnt, float beta, float * dst, int32_t ldc,
+        bool odd
+    ) {
+        float32x4_t acc[2 * P][4];
+        for (int r = 0; r < 2 * P; ++r) for (int q = 0; q < 4; ++q) acc[r][q] = vdupq_n_f32(0.0f);
+        for (int32_t g = 0; g < ng; ++g) {
+            const Int8Panel16x64 & p = tp[g];
+            int32x4_t sum[P][8];
+            for (int r = 0; r < P; ++r) for (int q = 0; q < 8; ++q) sum[r][q] = vdupq_n_s32(0);
+            for (int k8 = 0; k8 < 8; ++k8) {
+                int8x16_t a[P];
+                for (int r = 0; r < P; ++r) {
+                    const int8x8_t first = vld1_s8(aq[(size_t)(2 * r) * ng + g].qs + k8 * 8);
+                    a[r] = vcombine_s8(first, odd ? first : vld1_s8(aq[(size_t)(2 * r + 1) * ng + g].qs + k8 * 8));
+                }
+                for (int q = 0; q < 4; ++q) {
+                    const int8x16_t lo = vld1q_s8(p.q_lo + k8 * 64 + q * 16), hi = vld1q_s8(p.q_hi + k8 * 64 + q * 16);
+                    for (int r = 0; r < P; ++r) {
+                        sum[r][q] = vmmlaq_s32(sum[r][q], a[r], lo);
+                        sum[r][q + 4] = vmmlaq_s32(sum[r][q + 4], a[r], hi);
+                    }
+                }
+            }
+            for (int r = 0; r < P; ++r) {
+                const float d0 = aq[(size_t)(2 * r) * ng + g].d;
+                const float d1 = odd ? 0.0f : aq[(size_t)(2 * r + 1) * ng + g].d;
+                for (int q = 0; q < 4; ++q) {
+                    // Each sum holds two outputs of the first row, then the same two of the second.
+                    const int64x2_t x = vreinterpretq_s64_s32(sum[r][2 * q]), y = vreinterpretq_s64_s32(sum[r][2 * q + 1]);
+                    const float32x4_t s0 = vcvtq_f32_s32(vreinterpretq_s32_s64(vzip1q_s64(x, y)));
+                    const float32x4_t s1 = vcvtq_f32_s32(vreinterpretq_s32_s64(vzip2q_s64(x, y)));
+                    const float32x4_t d = vld1q_f32(p.d + q * 4);
+                    acc[2 * r][q] = vfmaq_f32(acc[2 * r][q], s0, vmulq_n_f32(d, d0));
+                    acc[2 * r + 1][q] = vfmaq_f32(acc[2 * r + 1][q], s1, vmulq_n_f32(d, d1));
+                }
+            }
+        }
+        for (int r = 0; r < (odd ? 1 : 2 * P); ++r) store_tile_neon(dst + (size_t)r * ldc, n_cnt, acc[r], nullptr, beta);
+    }
+
+    MITSUME_TARGET_I8MM void matmul_tiles_i8mm(
+        const ActBlockQ8 * aq, int32_t M, int32_t t0, int32_t t1, float beta, float * C, int32_t ldc
+    ) const {
+        for (int32_t t = t0; t < t1; ++t) {
+            const int32_t n_base = t * 16;
+            const int32_t n_cnt = std::min(16, N - n_base);
+            const Int8Panel16x64 * tp = panels.data() + (size_t)t * ng;
+            int32_t m = 0;
+            for (; m + 4 <= M; m += 4) {
+                matmul_pairs_i8mm<2>(aq + (size_t)m * ng, tp, ng, n_cnt, beta, C + (size_t)m * ldc + n_base, ldc, false);
+            }
+            for (; m < M; m += 2) {
+                matmul_pairs_i8mm<1>(aq + (size_t)m * ng, tp, ng, n_cnt, beta, C + (size_t)m * ldc + n_base, ldc, m + 1 == M);
+            }
+        }
+    }
+#endif
+
     void matmul_q8(const ActBlockQ8 * aq, int32_t M, float beta, float * C, int32_t ldc) const {
         auto run_tiles = [&](int32_t t0, int32_t t1) {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -2153,6 +2238,12 @@ struct PackedInt8Mat {
 #endif
             if (feat.avx2_fma) {
                 matmul_tiles_avx2(aq, M, t0, t1, beta, C, ldc);
+                return;
+            }
+#endif
+#ifdef MITSUME_HAVE_I8MM_TARGET
+            if (for_i8mm) {
+                matmul_tiles_i8mm(aq, M, t0, t1, beta, C, ldc);
                 return;
             }
 #endif
@@ -2183,7 +2274,7 @@ struct PackedInt8Mat {
         return "x86-scalar";
 #elif defined(__aarch64__) || defined(_M_ARM64)
 #if defined(__ARM_FEATURE_DOTPROD)
-        return "neon-sdot";
+        return cpu_features().neon_i8mm ? "neon-i8mm" : "neon-sdot";
 #else
         return "neon-scalar";
 #endif

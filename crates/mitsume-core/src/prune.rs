@@ -131,6 +131,41 @@ pub fn prune_dag_homophone_safe_with_protected(starts: &[u16], ends: &[u16], mar
     let mut protected_homophones = Vec::new();
     let extra_per_span = config.k_hom.saturating_sub(1);
     if extra_per_span > 0 {
+        let homophone_share = |best_attn: f32, cands: &[u32]| {
+            let same_span_attn: f32 = cands
+                .iter()
+                .map(|&i| attn_marginals[i as usize])
+                .sum();
+            if same_span_attn > 0.0 {
+                best_attn / same_span_attn
+            } else {
+                1.0
+            }
+        };
+
+        // Spend the deepest protection on the most homophone-uncertain dense span first. Dense backup
+        // edges multiply the DAG-LM input size, while most conversions have at most one genuinely
+        // uncertain homophone span.
+        let mut dense_order = Vec::new();
+        for &bi in best_path {
+            let bi_usize = bi as usize;
+            if bi_usize >= e_count {
+                continue;
+            }
+            let Some(cands) = best_spans.get(&(starts[bi_usize], ends[bi_usize])) else { continue };
+            let span_len = ends[bi_usize].saturating_sub(starts[bi_usize]);
+            let best_is_hira = surfaces.get(bi_usize).is_some_and(|s| is_pure_hiragana(s));
+            if best_is_hira || span_len > 4 || cands.len() < 8 {
+                continue;
+            }
+            let best_attn = attn_marginals[bi_usize];
+            let share = homophone_share(best_attn, cands);
+            if share < 0.95 {
+                dense_order.push((share, bi));
+            }
+        }
+        dense_order.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
         let mut ranked = Vec::new();
         for &bi in best_path {
             let bi_usize = bi as usize;
@@ -144,6 +179,7 @@ pub fn prune_dag_homophone_safe_with_protected(starts: &[u16], ends: &[u16], mar
             let best_phi = phi[bi_usize];
             let span_len = ends[bi_usize].saturating_sub(starts[bi_usize]);
             let best_attn = attn_marginals[bi_usize];
+            let best_homophone_share = homophone_share(best_attn, cands);
             let best_is_hira = surfaces.get(bi_usize).is_some_and(|s| is_pure_hiragana(s));
 
             // Skip forced homophone expansion ONLY for confident 1-char hiragana particles (e.g. の/は/を/が/に/て).
@@ -184,10 +220,15 @@ pub fn prune_dag_homophone_safe_with_protected(starts: &[u16], ends: &[u16], mar
                 4.min(extra_per_span)
             } else if !best_is_hira && span_len <= 4 && cands.len() >= 8 {
                 // Dense short homophone spans are the pruning failure mode exact verification cannot
-                // repair cheaply later. Protect genuinely ambiguous ones deeply enough that the
+                // repair cheaply later. Protect genuinely uncertain ones deeply enough that the
                 // contextual DAG-LM, rather than the context-free pruner, chooses among the plausible
-                // spellings; confident spans only need a shallow backup pool.
-                if best_attn < 0.95 {
+                // spellings. Use the same-span share rather than the raw edge marginal: a low marginal
+                // caused by competing segmentation boundaries is not homophone uncertainty. Spans with a
+                // dominant same-span spelling only need a shallow backup pool.
+                let most_uncertain_dense = dense_order
+                    .first()
+                    .is_some_and(|&(_, edge)| edge == bi);
+                if best_homophone_share < 0.95 && most_uncertain_dense {
                     extra_per_span.max(20)
                 } else {
                     extra_per_span.max(8)
@@ -401,7 +442,7 @@ mod tests {
         let mut phi = vec![-2.0f32; homophones];
         let mut regret: Vec<f32> = (1..=homophones).map(|i| i as f32).collect();
         marginals[0] = 0.9;
-        attn[0] = 0.8;
+        attn[0] = 0.2;
         phi[0] = -1.0;
         regret[0] = 0.0;
         for array in [&mut marginals, &mut attn] {
@@ -472,6 +513,56 @@ mod tests {
         }
         assert!(!dag.edges.contains(&9));
         assert!(dag.edges.contains(&12));
+    }
+
+    #[test]
+    fn deepest_dense_protection_goes_to_the_most_uncertain_span() {
+        // Two dense spans are both homophone-uncertain, but only the more uncertain first span gets
+        // the deep backup pool; the second stays shallow to bound DAG-LM cost.
+        let per_span = 22usize;
+        let total = per_span * 2;
+        let mut starts = vec![0u16; per_span];
+        starts.extend(vec![2u16; per_span]);
+        let mut ends = vec![2u16; per_span];
+        ends.extend(vec![4u16; per_span]);
+        let mut marginals = vec![0.001f32; total];
+        let mut attn = vec![0.001f32; total];
+        let mut phi = vec![-2.0f32; total];
+        let mut regret = vec![0.0f32; total];
+        for i in 1..per_span {
+            regret[i] = 8.0 + i as f32 * 0.1;
+            regret[per_span + i] = 8.0 + i as f32 * 0.1;
+        }
+        marginals[0] = 0.9;
+        marginals[per_span] = 0.9;
+        phi[0] = -1.0;
+        phi[per_span] = -1.0;
+        attn[0] = 0.05;
+        attn[per_span] = 0.15;
+        let best_path = [0u32, per_span as u32];
+        let surfaces = vec!["漢".to_string(); total];
+        let dag = prune_dag_homophone_safe_with_protected(
+            &starts,
+            &ends,
+            &marginals,
+            &attn,
+            &phi,
+            &regret,
+            &best_path,
+            &[],
+            &surfaces,
+            4,
+            PruneConfig::default(),
+        );
+        for edge in 1..=20u32 {
+            assert!(dag.edges.contains(&edge), "missing first-span homophone {edge}");
+        }
+        assert!(!dag.edges.contains(&21));
+        let second_best = per_span as u32;
+        for edge in second_best + 1..=second_best + 8 {
+            assert!(dag.edges.contains(&edge), "missing second-span homophone {edge}");
+        }
+        assert!(!dag.edges.contains(&(second_best + 9)));
     }
 
     #[test]

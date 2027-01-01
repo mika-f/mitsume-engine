@@ -1212,13 +1212,16 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
     };
     fwd_time += t0.elapsed();
 
-    // Keep ordinary K-best narrow and reserve the bounded exact-verification pool for
-    // full-lattice substitutions below.
+    // Keep short-sentence K-best narrow and reserve the bounded exact-verification pool for
+    // full-lattice substitutions below. Long multi-clause sentences keep the established wider
+    // finalist pool: their independent uncertain spans starve a narrow beam before substitution
+    // generation ever sees the right spelling.
     // - When there is no left context (`eff_context.is_empty()`), Forward LM scores the sentence start blind, so we
     //   slightly elevate Reverse LM weight to `max(cfg.rw, 0.55)` for balanced bidirectional disambiguation.
-    let eff_max_finalists = cfg.max_finalists;
-    let verification_finalists = cfg.max_finalists.max(VERIFICATION_FINALISTS);
-    let eff_finalist_gap = cfg.finalist_gap;
+    let is_long = active_len >= 20;
+    let eff_max_finalists = if is_long { cfg.max_finalists.max(12) } else { cfg.max_finalists };
+    let verification_finalists = eff_max_finalists.max(VERIFICATION_FINALISTS);
+    let eff_finalist_gap = if is_long { cfg.finalist_gap.max(8.0) } else { cfg.finalist_gap };
     let eff_rw: f32 = if eff_context.is_empty() && cfg.rw > 0.0 {
         cfg.rw.max(0.55)
     } else {

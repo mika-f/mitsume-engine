@@ -1296,6 +1296,10 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
                 p
             }
 
+            fn valid_injected_path(conv: &Conversion, p: &[u32]) -> bool {
+                !conv.path_needs_bracket_rewrite(p)
+            }
+
             fn inject_path(
                 conv: &Conversion,
                 seen: &mut std::collections::HashSet<String>,
@@ -1303,6 +1307,9 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
                 top_score: f32,
                 p: Vec<u32>,
             ) {
+                if !valid_injected_path(conv, &p) {
+                    return;
+                }
                 let mut txt = String::new();
                 for &e in &p {
                     txt.push_str(conv.lattice_edge_info(e).2);

@@ -742,6 +742,41 @@ impl Conversion {
         stack
     }
 
+    /// The closing bracket edge `e` should become immediately after `stack`, when its one-character reading
+    /// infers a bracket width different from the edge's own spelling.
+    fn inferred_closing_bracket(&self, e: u32, stack: &brackets::BracketStack, reading_chars: &[char]) -> Option<char> {
+        let eu = e as usize;
+        let (s, t) = (self.starts[eu] as usize, self.ends[eu] as usize);
+        self.whole_reading_span(s, t).and_then(|(rs, re)| {
+            if re != rs + 1 {
+                return None;
+            }
+            let rc = *reading_chars.get(rs)?;
+            let mut surf_chars = self.surfaces[eu].chars();
+            let sc = surf_chars.next()?;
+            if surf_chars.next().is_some() || sc != rc {
+                return None;
+            }
+            stack.expected_close_for(rc).filter(|&close| close != rc)
+        })
+    }
+
+    /// Whether `path` still has a closing-bracket edge `rewrite_closing_brackets` would change.
+    pub(crate) fn path_needs_bracket_rewrite(&self, path: &[u32]) -> bool {
+        if path.is_empty() || !self.reading.contains(['」', '）']) {
+            return false;
+        }
+        let reading_chars: Vec<char> = self.reading.chars().collect();
+        let mut stack = self.context_brackets.clone();
+        for &e in path {
+            if self.inferred_closing_bracket(e, &stack, &reading_chars).is_some() {
+                return true;
+            }
+            stack.push_str(&self.surfaces[e as usize]);
+        }
+        false
+    }
+
     /// Rewrites closing-bracket edges (`」` / `）`) in every whole candidate to match the innermost unmatched opening
     /// bracket from `context_brackets` and earlier edges in the candidate's own path.
     fn rewrite_closing_brackets(&mut self) {
@@ -758,18 +793,7 @@ impl Conversion {
             for &e in &cand.path {
                 let eu = e as usize;
                 let (s, t) = (self.starts[eu] as usize, self.ends[eu] as usize);
-                let inferred = self.whole_reading_span(s, t).and_then(|(rs, re)| {
-                    if re != rs + 1 {
-                        return None;
-                    }
-                    let rc = *reading_chars.get(rs)?;
-                    let mut surf_chars = self.surfaces[eu].chars();
-                    let sc = surf_chars.next()?;
-                    if surf_chars.next().is_some() || sc != rc {
-                        return None;
-                    }
-                    stack.expected_close_for(rc).filter(|&close| close != rc)
-                });
+                let inferred = self.inferred_closing_bracket(e, &stack, &reading_chars);
                 if let Some(close) = inferred {
                     let phi = self.phi[eu] + SYMBOL_ALT_MARGIN;
                     let edge = self.ensure_symbol_edge(s, t, e, &close.to_string(), phi);

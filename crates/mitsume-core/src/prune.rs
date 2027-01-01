@@ -184,9 +184,14 @@ pub fn prune_dag_homophone_safe_with_protected(starts: &[u16], ends: &[u16], mar
                 4.min(extra_per_span)
             } else if !best_is_hira && span_len <= 4 && cands.len() >= 8 {
                 // Dense short homophone spans are the pruning failure mode exact verification cannot
-                // repair cheaply later. Protect them deeply enough that the contextual DAG-LM, rather
-                // than the context-free pruner, chooses among the plausible spellings.
-                extra_per_span.max(20)
+                // repair cheaply later. Protect genuinely ambiguous ones deeply enough that the
+                // contextual DAG-LM, rather than the context-free pruner, chooses among the plausible
+                // spellings; confident spans only need a shallow backup pool.
+                if best_attn < 0.95 {
+                    extra_per_span.max(20)
+                } else {
+                    extra_per_span.max(8)
+                }
             } else {
                 extra_per_span
             };
@@ -424,6 +429,49 @@ mod tests {
         }
         assert!(!dag.edges.contains(&21));
         assert!(dag.edges.contains(&22));
+    }
+
+    #[test]
+    fn confident_dense_homophone_spans_use_a_shallow_backup_pool() {
+        // Confident dense spans keep eight backups rather than expanding the DAG-LM input deeply.
+        let homophones = 12usize;
+        let mut starts = vec![0u16; homophones];
+        let mut ends = vec![2u16; homophones];
+        starts.push(2);
+        ends.push(3);
+        let mut marginals = vec![0.001f32; homophones];
+        let mut attn = vec![0.001f32; homophones];
+        let mut phi = vec![-2.0f32; homophones];
+        let mut regret: Vec<f32> = (1..=homophones).map(|i| i as f32 + 7.5).collect();
+        marginals[0] = 0.9;
+        attn[0] = 0.98;
+        phi[0] = -1.0;
+        regret[0] = 0.0;
+        for array in [&mut marginals, &mut attn] {
+            array.push(1.0);
+        }
+        phi.push(-1.0);
+        regret.push(0.0);
+        let best_path = [0u32, 12];
+        let surfaces = vec!["漢".to_string(); homophones + 1];
+        let dag = prune_dag_homophone_safe_with_protected(
+            &starts,
+            &ends,
+            &marginals,
+            &attn,
+            &phi,
+            &regret,
+            &best_path,
+            &[],
+            &surfaces,
+            3,
+            PruneConfig::default(),
+        );
+        for edge in 1..=8u32 {
+            assert!(dag.edges.contains(&edge), "missing homophone {edge}");
+        }
+        assert!(!dag.edges.contains(&9));
+        assert!(dag.edges.contains(&12));
     }
 
     #[test]

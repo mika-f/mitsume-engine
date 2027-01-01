@@ -1308,6 +1308,7 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
 
             fn inject_path(
                 conv: &Conversion,
+                existing: &FxHashMap<String, Candidate>,
                 seen: &mut std::collections::HashSet<String>,
                 injected: &mut Vec<Candidate>,
                 top_score: f32,
@@ -1321,15 +1322,17 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
                     txt.push_str(conv.lattice_edge_info(e).2);
                 }
                 if seen.insert(txt.clone()) {
-                    injected.push(Candidate {
+                    let mut candidate = existing.get(&txt).cloned().unwrap_or(Candidate {
                         text: txt,
                         score: top_score - 1.0,
-                        path: p,
+                        path: Vec::new(),
                         user: false,
                         english: false,
                         partial: false,
                         sign: false,
                     });
+                    candidate.path = p;
+                    injected.push(candidate);
                 }
             }
 
@@ -1405,6 +1408,10 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
             if !span_options.is_empty() {
                 let mut seen: std::collections::HashSet<String> =
                     bi_fused[..n].iter().map(|c| c.text.clone()).collect();
+                let existing: FxHashMap<String, Candidate> = bi_fused
+                    .iter()
+                    .map(|c| (c.text.clone(), c.clone()))
+                    .collect();
                 let mut injected: Vec<Candidate> = Vec::new();
                 let budget = verification_finalists.saturating_sub(n);
 
@@ -1430,7 +1437,7 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
                         break;
                     }
                     let p = substituted_path(top_path, &[(p_idx, repl)]);
-                    inject_path(conv, &mut seen, &mut injected, top_score, p);
+                    inject_path(conv, &existing, &mut seen, &mut injected, top_score, p);
                 }
 
                 // Only after the single substitutions, combine the best alternative of independent uncertain spans.
@@ -1450,7 +1457,7 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
                         }
                     }
                     let p = substituted_path(top_path, &replacements);
-                    inject_path(conv, &mut seen, &mut injected, top_score, p);
+                    inject_path(conv, &existing, &mut seen, &mut injected, top_score, p);
                 }
 
                 if !injected.is_empty() {

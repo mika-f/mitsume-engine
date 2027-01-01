@@ -1313,6 +1313,7 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
             fn inject_path(
                 conv: &Conversion,
                 existing: &FxHashMap<String, Candidate>,
+                already_verified: &std::collections::HashSet<String>,
                 seen: &mut std::collections::HashSet<String>,
                 injected: &mut Vec<Candidate>,
                 top_score: f32,
@@ -1324,6 +1325,9 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
                 let mut txt = String::new();
                 for &e in &p {
                     txt.push_str(conv.lattice_edge_info(e).2);
+                }
+                if already_verified.contains(&txt) {
+                    return;
                 }
                 if seen.insert(txt.clone()) {
                     let mut candidate = existing.get(&txt).cloned().unwrap_or(Candidate {
@@ -1414,6 +1418,8 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
                 // pool, leaving no room for the reach this pass exists to add. Keep the total pool
                 // unchanged, but reserve a small part of it when substitutions are available.
                 let fused_n = n;
+                let already_verified: std::collections::HashSet<String> =
+                    bi_fused[..fused_n].iter().map(|c| c.text.clone()).collect();
                 n = n.min(verification_finalists.saturating_sub(SUBSTITUTION_RESERVE).max(2));
                 let mut seen: std::collections::HashSet<String> =
                     bi_fused[..n].iter().map(|c| c.text.clone()).collect();
@@ -1446,7 +1452,7 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
                         break;
                     }
                     let p = substituted_path(top_path, &[(p_idx, repl)]);
-                    inject_path(conv, &existing, &mut seen, &mut injected, top_score, p);
+                    inject_path(conv, &existing, &already_verified, &mut seen, &mut injected, top_score, p);
                 }
 
                 // Only after the single substitutions, combine the best alternative of independent uncertain spans.
@@ -1466,7 +1472,7 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
                         }
                     }
                     let p = substituted_path(top_path, &replacements);
-                    inject_path(conv, &existing, &mut seen, &mut injected, top_score, p);
+                    inject_path(conv, &existing, &already_verified, &mut seen, &mut injected, top_score, p);
                 }
 
                 if !injected.is_empty() {
@@ -1477,6 +1483,7 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
                     tail.retain(|c| !seen.contains(&c.text));
                     let refill = verification_finalists
                         .saturating_sub(n + injected.len())
+                        .min(fused_n - n)
                         .min(tail.len());
                     let refill: Vec<_> = tail.drain(..refill).collect();
                     bi_fused.extend(injected);

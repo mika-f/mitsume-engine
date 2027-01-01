@@ -1330,6 +1330,12 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
                     return;
                 }
                 if seen.insert(txt.clone()) {
+                    let has_user_edge = p
+                        .iter()
+                        .any(|&e| conv.user_edges().get(e as usize).copied().unwrap_or(false));
+                    let has_word_edge = conv.words().is_some_and(|words| {
+                        p.iter().any(|&e| words.get(e as usize).copied().unwrap_or(false))
+                    });
                     let mut candidate = existing.get(&txt).cloned().unwrap_or(Candidate {
                         text: txt,
                         score: top_score - 1.0,
@@ -1339,6 +1345,8 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
                         partial: false,
                         sign: false,
                     });
+                    candidate.user |= has_user_edge;
+                    candidate.english |= has_word_edge;
                     candidate.path = p;
                     injected.push(candidate);
                 }

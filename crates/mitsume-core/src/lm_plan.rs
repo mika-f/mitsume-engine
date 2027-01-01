@@ -96,6 +96,15 @@ impl Default for ThreeTierConfig {
     }
 }
 
+/// Exact verification is dense attention over the candidate prefix trie, so its cost grows with
+/// candidates times sentence length. Keep the total exact-verification pool bounded and spend most
+/// of it on a few lattice substitutions rather than on a wide fused K-best list.
+const VERIFICATION_FINALISTS: usize = 8;
+const HOMOPHONE_SUBSTITUTIONS: usize = 3;
+const BINARY_SPLIT_SUBSTITUTIONS: usize = 8;
+const SUBSTITUTION_SPANS: usize = 5;
+const SUBSTITUTION_CRF_GAP: f32 = 8.0;
+
 /// Extracts the last `max_chars` Unicode scalars of `context`.
 pub fn tail_context(context: &str, max_chars: usize) -> &str {
     if max_chars == 0 || context.is_empty() {
@@ -1203,15 +1212,13 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
     };
     fwd_time += t0.elapsed();
 
-    // Long-sentence & empty-context adaptive Tier-2/Tier-3 scaling:
-    // - Short sentences (<20 active kana) keep exact default `max_finalists=5` & `finalist_gap=6.0` (zero latency overhead).
-    // - Long multi-clause sentences (>=20 active kana) expand Tier-3 finalist pool to 12 (`gap=8.0`) + Uncertain-Span
-    //   Cartesian Product injection to prevent Top-5 beam starvation across independent uncertain spans.
+    // Keep ordinary K-best narrow and reserve the bounded exact-verification pool for
+    // full-lattice substitutions below.
     // - When there is no left context (`eff_context.is_empty()`), Forward LM scores the sentence start blind, so we
     //   slightly elevate Reverse LM weight to `max(cfg.rw, 0.55)` for balanced bidirectional disambiguation.
-    let is_long = active_len >= 20;
-    let eff_max_finalists = if is_long { cfg.max_finalists.max(12) } else { cfg.max_finalists };
-    let eff_finalist_gap = if is_long { cfg.finalist_gap.max(8.0) } else { cfg.finalist_gap };
+    let eff_max_finalists = cfg.max_finalists;
+    let verification_finalists = cfg.max_finalists.max(VERIFICATION_FINALISTS);
+    let eff_finalist_gap = cfg.finalist_gap;
     let eff_rw: f32 = if eff_context.is_empty() && cfg.rw > 0.0 {
         cfg.rw.max(0.55)
     } else {
@@ -1257,74 +1264,191 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
         while n < cap_n && (top_score - bi_fused[n].score) <= eff_finalist_gap {
             n += 1;
         }
-        // Long-sentence Uncertain-Span Cartesian Product augmentation:
-        // On long sentences (>=20 active kana) with 2-3 independent uncertain spans, K-best beam can starve the global
-        // optimum. Splice top-2 alternatives on up to 3 uncertain spans of bi_fused[0] into Exact Tier-3 verification.
-        if is_long && !bi_fused[0].path.is_empty() {
-            if let (Some(dag), Some(fm)) = (conv.pruned_dag(), conv.fused_marginals()) {
-                let top_path = &bi_fused[0].path;
-                let mut span_alts: Vec<(usize, u32, f32)> = Vec::new();
-                for (p_idx, &best_e) in top_path.iter().enumerate() {
-                    let (bs, be, _) = conv.lattice_edge_info(best_e);
-                    let mut best_alt: Option<(u32, f32)> = None;
-                    for (di, &de) in dag.edges.iter().enumerate() {
-                        if de == best_e {
-                            continue;
-                        }
-                        let (ds, de_end, _) = conv.lattice_edge_info(de);
-                        if ds == bs && de_end == be && fm[di] >= 0.06 {
-                            if best_alt.map_or(true, |(_, cur)| fm[di] > cur) {
-                                best_alt = Some((de, fm[di]));
-                            }
-                        }
-                    }
-                    if let Some((alt_e, alt_m)) = best_alt {
-                        span_alts.push((p_idx, alt_e, alt_m));
+        // Candidate-reach augmentation: exact verification cannot choose a spelling that K-best never reaches,
+        // and pruning can be overconfident on dense homophone spans. Build a bounded pool of full-lattice
+        // substitutions around the best fused path: same-span homophones plus binary resegmentations of a span
+        // (for example a long noun hiding particle+noun or compound+noun boundaries). Rank those substitutions
+        // by the exact semi-Markov CRF score of the whole resulting sentence, then verify the best of them with
+        // the character LM. This relaxes pruning only where verification can still reject the alternative.
+        if !bi_fused[0].path.is_empty() {
+            let top_path = &bi_fused[0].path;
+            let top_crf = engine.crf_path_score(conv, top_path);
+            let lattice_len = conv.lattice_len();
+            let edge_count = conv.lattice_edge_count();
+            let mut by_start: Vec<Vec<(usize, u32)>> = vec![Vec::new(); lattice_len + 1];
+            for edge in 0..edge_count as u32 {
+                let (s, e, _) = conv.lattice_edge_info(edge);
+                if s <= lattice_len && e <= lattice_len {
+                    by_start[s].push((e, edge));
+                }
+            }
+
+            fn substituted_path(top_path: &[u32], replacements: &[(usize, Vec<u32>)]) -> Vec<u32> {
+                let mut p = top_path.to_vec();
+                let mut ordered: Vec<(usize, &[u32])> = replacements
+                    .iter()
+                    .map(|(at, repl)| (*at, repl.as_slice()))
+                    .collect();
+                ordered.sort_by(|a, b| b.0.cmp(&a.0));
+                for (at, repl) in ordered {
+                    p.splice(at..=at, repl.iter().copied());
+                }
+                p
+            }
+
+            fn inject_path(
+                conv: &Conversion,
+                seen: &mut std::collections::HashSet<String>,
+                injected: &mut Vec<Candidate>,
+                top_score: f32,
+                p: Vec<u32>,
+            ) {
+                let mut txt = String::new();
+                for &e in &p {
+                    txt.push_str(conv.lattice_edge_info(e).2);
+                }
+                if seen.insert(txt.clone()) {
+                    injected.push(Candidate {
+                        text: txt,
+                        score: top_score - 1.0,
+                        path: p,
+                        user: false,
+                        english: false,
+                        partial: false,
+                        sign: false,
+                    });
+                }
+            }
+
+            let mut span_options: Vec<(usize, Vec<(f32, Vec<u32>)>)> = Vec::new();
+            for (p_idx, &best_e) in top_path.iter().enumerate() {
+                let (bs, be, best_surface) = conv.lattice_edge_info(best_e);
+                if bs >= be || be > lattice_len {
+                    continue;
+                }
+                // One-kana particles attract endless bogus homophones; pruning already refuses to expand them.
+                if be - bs == 1
+                    && best_surface
+                        .chars()
+                        .all(|c| ('\u{3041}'..='\u{3096}').contains(&c) || c == 'ー')
+                {
+                    continue;
+                }
+                let mut substitutions: Vec<(f32, Vec<u32>)> = Vec::new();
+
+                // Same-span homophones. Deep dense-span coverage belongs in the pruned DAG;
+                // exact verification only needs a shallow backup pool for spellings crowded out of K-best.
+                let mut homophones: Vec<(f32, u32)> = Vec::new();
+                for &(end, edge) in &by_start[bs] {
+                    if end == be && edge != best_e {
+                        homophones.push((conv.lattice_edge_score(edge), edge));
                     }
                 }
-                span_alts.sort_by(|a, b| b.2.total_cmp(&a.2));
-                span_alts.truncate(3);
-                if !span_alts.is_empty() {
-                    let mut seen: std::collections::HashSet<String> =
-                        bi_fused[..n].iter().map(|c| c.text.clone()).collect();
-                    let m = span_alts.len();
-                    let mut injected: Vec<Candidate> = Vec::new();
-                    for mask in 1usize..(1usize << m) {
-                        if n + injected.len() >= eff_max_finalists.max(12) {
-                            break;
-                        }
-                        let mut p = top_path.clone();
-                        for bit in 0..m {
-                            if (mask & (1 << bit)) != 0 {
-                                p[span_alts[bit].0] = span_alts[bit].1;
+                homophones.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                homophones.truncate(HOMOPHONE_SUBSTITUTIONS);
+                for (_, edge) in homophones {
+                    let p = substituted_path(top_path, &[(p_idx, vec![edge])]);
+                    let score = engine.crf_path_score(conv, &p);
+                    if top_crf - score <= SUBSTITUTION_CRF_GAP {
+                        substitutions.push((score, vec![edge]));
+                    }
+                }
+
+                // Binary resegmentations. Long homophone spans often conceal a productive two-part boundary;
+                // keep only the locally plausible few before scoring them as whole sentences.
+                if be - bs >= 2 {
+                    let mut splits: Vec<(f32, Vec<u32>)> = Vec::new();
+                    for cut in (bs + 1)..be {
+                        for &(a_end, a) in &by_start[bs] {
+                            if a_end != cut {
+                                continue;
+                            }
+                            for &(b_end, b) in &by_start[cut] {
+                                if b_end == be {
+                                    let local =
+                                        conv.lattice_edge_score(a) + conv.lattice_edge_score(b);
+                                    splits.push((local, vec![a, b]));
+                                }
                             }
                         }
-                        let mut txt = String::new();
-                        for &e in &p {
-                            txt.push_str(conv.lattice_edge_info(e).2);
-                        }
-                        if seen.insert(txt.clone()) {
-                            injected.push(Candidate {
-                                text: txt,
-                                score: top_score - 1.0,
-                                path: p,
-                                user: false,
-                                english: false,
-                                partial: false,
-                                sign: false,
-                            });
+                    }
+                    splits.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    splits.truncate(BINARY_SPLIT_SUBSTITUTIONS);
+                    for (_, repl) in splits {
+                        let p = substituted_path(top_path, &[(p_idx, repl.clone())]);
+                        let score = engine.crf_path_score(conv, &p);
+                        // Resegmentations pay a structural CRF penalty even when contextually right,
+                        // so unlike same-span homophones they are not filtered by SUBSTITUTION_CRF_GAP.
+                        substitutions.push((score, repl));
+                    }
+                }
+
+                substitutions.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                if !substitutions.is_empty() {
+                    span_options.push((p_idx, substitutions));
+                }
+            }
+
+            if !span_options.is_empty() {
+                let mut seen: std::collections::HashSet<String> =
+                    bi_fused[..n].iter().map(|c| c.text.clone()).collect();
+                let mut injected: Vec<Candidate> = Vec::new();
+                let budget = verification_finalists.saturating_sub(n);
+
+                span_options.sort_by(|a, b| b.1[0].0.total_cmp(&a.1[0].0));
+                span_options.truncate(SUBSTITUTION_SPANS);
+
+                // Single substitutions first, globally by whole-sentence CRF score: one wrong span is the common
+                // case, and this keeps backup homophones and competing segmentations in contention
+                // without a per-span quota.
+                let mut all: Vec<(f32, usize, Vec<u32>)> = Vec::new();
+                for (p_idx, substitutions) in &span_options {
+                    for (score, repl) in substitutions {
+                        all.push((*score, *p_idx, repl.clone()));
+                    }
+                }
+                all.sort_by(|a, b| {
+                    b.0.total_cmp(&a.0)
+                        .then_with(|| a.1.cmp(&b.1))
+                        .then_with(|| a.2.cmp(&b.2))
+                });
+                for (_, p_idx, repl) in all {
+                    if injected.len() >= budget {
+                        break;
+                    }
+                    let p = substituted_path(top_path, &[(p_idx, repl)]);
+                    inject_path(conv, &mut seen, &mut injected, top_score, p);
+                }
+
+                // Only after the single substitutions, combine the best alternative of independent uncertain spans.
+                let m = span_options.len();
+                for mask in 1usize..(1usize << m) {
+                    if injected.len() >= budget {
+                        break;
+                    }
+                    if mask.count_ones() < 2 {
+                        continue;
+                    }
+                    let mut replacements = Vec::new();
+                    for bit in 0..m {
+                        if (mask & (1 << bit)) != 0 {
+                            replacements
+                                .push((span_options[bit].0, span_options[bit].1[0].1.clone()));
                         }
                     }
-                    if !injected.is_empty() {
-                        // One the K-best has past the finalists moves up: no spelling is there twice.
-                        let mut tail = bi_fused.split_off(n);
-                        tail.retain(|c| !seen.contains(&c.text));
-                        bi_fused.extend(injected);
-                        n = bi_fused.len();
-                        bi_fused.extend(tail);
-                        // They are the conversion's candidates too: the caller splits and edits them by `order`.
-                        conv.set_candidates(bi_fused.clone());
-                    }
+                    let p = substituted_path(top_path, &replacements);
+                    inject_path(conv, &mut seen, &mut injected, top_score, p);
+                }
+
+                if !injected.is_empty() {
+                    // K-best spellings past the finalists move down, and no spelling appears twice.
+                    let mut tail = bi_fused.split_off(n);
+                    tail.retain(|c| !seen.contains(&c.text));
+                    bi_fused.extend(injected);
+                    n = bi_fused.len();
+                    bi_fused.extend(tail);
+                    // They are the conversion's candidates too: the caller splits and edits them by `order`.
+                    conv.set_candidates(bi_fused.clone());
                 }
             }
         }

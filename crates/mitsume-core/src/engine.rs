@@ -389,6 +389,16 @@ impl Conversion {
         (self.starts[e] as usize, self.ends[e] as usize, &self.surfaces[e])
     }
 
+    /// Number of edges in the conversion's full lattice.
+    pub(crate) fn lattice_edge_count(&self) -> usize {
+        self.surfaces.len()
+    }
+
+    /// The pruner's unary score of a full-lattice edge.
+    pub(crate) fn lattice_edge_score(&self, edge: u32) -> f32 {
+        self.phi.get(edge as usize).copied().unwrap_or(0.0)
+    }
+
     /// Number of positions in this conversion's lattice (`0..=lattice_len()`).
     pub fn lattice_len(&self) -> usize {
         self.length

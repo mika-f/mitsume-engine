@@ -1906,6 +1906,70 @@ impl<B: Backend> Engine<B> {
         score
     }
 
+    /// Score a path that replaces one edge of a previously scored path, recomputing only the
+    /// local unary and transition terms. This is the same semi-Markov CRF score as
+    /// `crf_path_score` on the substituted path, but costs O(rank) per boundary instead of
+    /// O(path_len * rank), which matters when exact verification enumerates many substitutions.
+    pub fn crf_substituted_edge_score(
+        &self,
+        conversion: &Conversion,
+        top_crf: f32,
+        top_path: &[u32],
+        at: usize,
+        replacement: &[u32],
+    ) -> f32 {
+        if top_path.is_empty() || replacement.is_empty() || at >= top_path.len() {
+            return 0.0;
+        }
+        let dim = conversion.rank;
+        if dim == 0 {
+            return 0.0;
+        }
+        let edge_count = conversion.phi.len();
+        if top_path.iter().chain(replacement.iter()).any(|&e| e as usize >= edge_count) {
+            return 0.0;
+        }
+        let scale = 1.0 / (dim as f32).sqrt();
+        let dot = crate::kbest::dot;
+        let left = |e: usize| &conversion.left[e * dim..(e + 1) * dim];
+        let right = |e: usize| &conversion.right[e * dim..(e + 1) * dim];
+        let bos_score = |e: usize| dot(right(e), self.backend.bos()) * scale;
+        let eos_score = |e: usize| dot(left(e), self.backend.eos()) * scale;
+        let transition = |from: usize, to: usize| dot(left(from), right(to)) * scale;
+
+        let original = top_path[at] as usize;
+        let mut old_terms = conversion.phi[original];
+        if at > 0 {
+            old_terms += transition(top_path[at - 1] as usize, original);
+        } else {
+            old_terms += bos_score(original);
+        }
+        if at + 1 < top_path.len() {
+            old_terms += transition(original, top_path[at + 1] as usize);
+        } else {
+            old_terms += eos_score(original);
+        }
+
+        let first = replacement[0] as usize;
+        let last = replacement[replacement.len() - 1] as usize;
+        let mut new_terms: f32 = replacement.iter().map(|&e| conversion.phi[e as usize]).sum();
+        if at > 0 {
+            new_terms += transition(top_path[at - 1] as usize, first);
+        } else {
+            new_terms += bos_score(first);
+        }
+        for pair in replacement.windows(2) {
+            new_terms += transition(pair[0] as usize, pair[1] as usize);
+        }
+        if at + 1 < top_path.len() {
+            new_terms += transition(last, top_path[at + 1] as usize);
+        } else {
+            new_terms += eos_score(last);
+        }
+
+        top_crf - old_terms + new_terms
+    }
+
     /// Computes the preserved personalization bonus for a full candidate `path` during Tier-3 exact
     /// verification so user lexicon words (`1.15x`), confirmed history (`0.65x`), and active explicit
     /// writing-style choices (`+12.0` for `style_sensitive` edges on the Pruner's 1-best path) are not

@@ -1345,71 +1345,88 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
             }
 
             let mut span_options: Vec<(usize, Vec<(f32, Vec<u32>)>)> = Vec::new();
-            for (p_idx, &best_e) in top_path.iter().enumerate() {
-                let (bs, be, best_surface) = conv.lattice_edge_info(best_e);
-                if bs >= be || be > lattice_len {
-                    continue;
-                }
-                // One-kana particles attract endless bogus homophones; pruning already refuses to expand them.
-                if be - bs == 1
-                    && best_surface
-                        .chars()
-                        .all(|c| ('\u{3041}'..='\u{3096}').contains(&c) || c == 'ー')
-                {
-                    continue;
-                }
-                let mut substitutions: Vec<(f32, Vec<u32>)> = Vec::new();
-
-                // Same-span homophones. Deep dense-span coverage belongs in the pruned DAG;
-                // exact verification only needs a shallow backup pool for spellings crowded out of K-best.
-                let mut homophones: Vec<(f32, u32)> = Vec::new();
-                for &(end, edge) in &by_start[bs] {
-                    if end == be && edge != best_e {
-                        homophones.push((conv.lattice_edge_score(edge), edge));
+            // With only two fused finalists there is no slot to reserve without displacing one of them;
+            // skip substitution construction entirely in that case.
+            if n > 2 {
+                for (p_idx, &best_e) in top_path.iter().enumerate() {
+                    let (bs, be, best_surface) = conv.lattice_edge_info(best_e);
+                    if bs >= be || be > lattice_len {
+                        continue;
                     }
-                }
-                homophones.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                homophones.truncate(HOMOPHONE_SUBSTITUTIONS);
-                for (_, edge) in homophones {
-                    let p = substituted_path(top_path, &[(p_idx, vec![edge])]);
-                    let score = engine.crf_path_score(conv, &p);
-                    if top_crf - score <= SUBSTITUTION_CRF_GAP {
-                        substitutions.push((score, vec![edge]));
+                    // One-kana particles attract endless bogus homophones; pruning already refuses to expand them.
+                    if be - bs == 1
+                        && best_surface
+                            .chars()
+                            .all(|c| ('\u{3041}'..='\u{3096}').contains(&c) || c == 'ー')
+                    {
+                        continue;
                     }
-                }
+                    let mut substitutions: Vec<(f32, Vec<u32>)> = Vec::new();
 
-                // Binary resegmentations. Long homophone spans often conceal a productive two-part boundary;
-                // keep only the locally plausible few before scoring them as whole sentences.
-                if be - bs >= 2 {
-                    let mut splits: Vec<(f32, Vec<u32>)> = Vec::new();
-                    for cut in (bs + 1)..be {
-                        for &(a_end, a) in &by_start[bs] {
-                            if a_end != cut {
-                                continue;
-                            }
-                            for &(b_end, b) in &by_start[cut] {
-                                if b_end == be {
-                                    let local =
-                                        conv.lattice_edge_score(a) + conv.lattice_edge_score(b);
-                                    splits.push((local, vec![a, b]));
+                    // Same-span homophones. Deep dense-span coverage belongs in the pruned DAG;
+                    // exact verification only needs a shallow backup pool for spellings crowded out of K-best.
+                    let mut homophones: Vec<(f32, u32)> = Vec::new();
+                    for &(end, edge) in &by_start[bs] {
+                        if end == be && edge != best_e {
+                            homophones.push((conv.lattice_edge_score(edge), edge));
+                        }
+                    }
+                    homophones.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    homophones.truncate(HOMOPHONE_SUBSTITUTIONS);
+                    for (_, edge) in homophones {
+                        let score = engine.crf_substituted_edge_score(
+                            conv,
+                            top_crf,
+                            top_path,
+                            p_idx,
+                            &[edge],
+                        );
+                        if top_crf - score <= SUBSTITUTION_CRF_GAP {
+                            substitutions.push((score, vec![edge]));
+                        }
+                    }
+
+                    // Binary resegmentations. Long homophone spans often conceal a productive two-part boundary;
+                    // keep only the locally plausible few before scoring them as whole sentences.
+                    if be - bs >= 2 {
+                        let mut splits: Vec<(f32, Vec<u32>)> = Vec::new();
+                        for cut in (bs + 1)..be {
+                            for &(a_end, a) in &by_start[bs] {
+                                if a_end != cut {
+                                    continue;
+                                }
+                                for &(b_end, b) in &by_start[cut] {
+                                    if b_end == be {
+                                        let local =
+                                            conv.lattice_edge_score(a) + conv.lattice_edge_score(b);
+                                        splits.push((local, vec![a, b]));
+                                    }
                                 }
                             }
                         }
+                        splits.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                        splits.truncate(BINARY_SPLIT_SUBSTITUTIONS);
+                        for (_, repl) in splits {
+                            let score = engine.crf_substituted_edge_score(
+                                conv,
+                                top_crf,
+                                top_path,
+                                p_idx,
+                                &repl,
+                            );
+                            // Resegmentations pay a structural CRF penalty even when contextually right,
+                            // so they get a wider allowance than same-span homophones; wholly implausible
+                            // splits still stay out of the small exact-verification reserve.
+                            if top_crf - score <= SUBSTITUTION_CRF_GAP * 2.0 {
+                                substitutions.push((score, repl));
+                            }
+                        }
                     }
-                    splits.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                    splits.truncate(BINARY_SPLIT_SUBSTITUTIONS);
-                    for (_, repl) in splits {
-                        let p = substituted_path(top_path, &[(p_idx, repl.clone())]);
-                        let score = engine.crf_path_score(conv, &p);
-                        // Resegmentations pay a structural CRF penalty even when contextually right,
-                        // so unlike same-span homophones they are not filtered by SUBSTITUTION_CRF_GAP.
-                        substitutions.push((score, repl));
-                    }
-                }
 
-                substitutions.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                if !substitutions.is_empty() {
-                    span_options.push((p_idx, substitutions));
+                    substitutions.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    if !substitutions.is_empty() {
+                        span_options.push((p_idx, substitutions));
+                    }
                 }
             }
 
@@ -1420,7 +1437,10 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
                 let fused_n = n;
                 let already_verified: std::collections::HashSet<String> =
                     bi_fused[..fused_n].iter().map(|c| c.text.clone()).collect();
-                n = n.min(verification_finalists.saturating_sub(SUBSTITUTION_RESERVE).max(2));
+                n = fused_n
+                    .saturating_sub(SUBSTITUTION_RESERVE)
+                    .max(2)
+                    .min(fused_n);
                 let mut seen: std::collections::HashSet<String> =
                     bi_fused[..n].iter().map(|c| c.text.clone()).collect();
                 let existing: FxHashMap<String, Candidate> = bi_fused
@@ -1428,9 +1448,7 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
                     .map(|c| (c.text.clone(), c.clone()))
                     .collect();
                 let mut injected: Vec<Candidate> = Vec::new();
-                let budget = verification_finalists
-                    .saturating_sub(n)
-                    .min(SUBSTITUTION_RESERVE);
+                let budget = fused_n.saturating_sub(n);
 
                 span_options.sort_by(|a, b| b.1[0].0.total_cmp(&a.1[0].0));
                 span_options.truncate(SUBSTITUTION_SPANS);

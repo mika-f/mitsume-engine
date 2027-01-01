@@ -97,8 +97,8 @@ impl Default for ThreeTierConfig {
 }
 
 /// Exact verification is dense attention over the candidate prefix trie, so its cost grows with
-/// candidates times sentence length. Keep the total exact-verification pool bounded and spend most
-/// of it on a few lattice substitutions rather than on a wide fused K-best list.
+/// candidates times sentence length. Keep the total exact-verification pool bounded and reserve
+/// only a small part of it for full-lattice substitutions.
 const VERIFICATION_FINALISTS: usize = 8;
 const HOMOPHONE_SUBSTITUTIONS: usize = 3;
 const BINARY_SPLIT_SUBSTITUTIONS: usize = 8;
@@ -1360,8 +1360,9 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
                 }
                 let mut substitutions: Vec<(f32, Vec<u32>)> = Vec::new();
 
-                // Same-span homophones. Deep dense-span coverage belongs in the pruned DAG;
-                // exact verification only needs a shallow backup pool for spellings crowded out of K-best.
+                // Same-span homophones. Exact verification only needs a shallow backup pool for
+                // spellings crowded out of K-best; deep dense-span expansion in the pruned DAG is
+                // too expensive in live conversion.
                 let mut homophones: Vec<(f32, u32)> = Vec::new();
                 for &(end, edge) in &by_start[bs] {
                     if end == be && edge != best_e {

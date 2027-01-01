@@ -1297,6 +1297,12 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
             }
 
             fn valid_injected_path(conv: &Conversion, p: &[u32]) -> bool {
+                if conv.words().is_some_and(|words| {
+                    p.windows(2)
+                        .any(|pair| words[pair[0] as usize] && words[pair[1] as usize])
+                }) {
+                    return false;
+                }
                 !conv.path_needs_bracket_rewrite(p)
             }
 

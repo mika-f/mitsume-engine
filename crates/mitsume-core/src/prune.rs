@@ -131,57 +131,6 @@ pub fn prune_dag_homophone_safe_with_protected(starts: &[u16], ends: &[u16], mar
     let mut protected_homophones = Vec::new();
     let extra_per_span = config.k_hom.saturating_sub(1);
     if extra_per_span > 0 {
-        let homophone_eligible = |best_edge: u32, best_phi: f32, edge: u32| {
-            if edge == best_edge {
-                return false;
-            }
-            let iu = edge as usize;
-            marginals[iu] >= config.min_hom_m
-                || (has_regret && regret[iu] <= 14.0)
-                || phi[iu] >= best_phi - 12.0
-        };
-        let homophone_share = |best_attn: f32, cands: &[u32]| {
-            let same_span_attn: f32 = cands
-                .iter()
-                .map(|&i| attn_marginals[i as usize])
-                .sum();
-            if same_span_attn > 0.0 {
-                best_attn / same_span_attn
-            } else {
-                1.0
-            }
-        };
-
-        // Spend the deepest protection on the most homophone-uncertain dense span first. Dense backup
-        // edges multiply the DAG-LM input size, while most conversions have at most one genuinely
-        // uncertain homophone span.
-        let mut dense_order = Vec::new();
-        for &bi in best_path {
-            let bi_usize = bi as usize;
-            if bi_usize >= e_count {
-                continue;
-            }
-            let Some(cands) = best_spans.get(&(starts[bi_usize], ends[bi_usize])) else { continue };
-            let span_len = ends[bi_usize].saturating_sub(starts[bi_usize]);
-            let best_is_hira = surfaces.get(bi_usize).is_some_and(|s| is_pure_hiragana(s));
-            if best_is_hira || span_len > 4 || cands.len() < 8 {
-                continue;
-            }
-            let best_attn = attn_marginals[bi_usize];
-            let best_phi = phi[bi_usize];
-            let eligible = cands
-                .iter()
-                .filter(|&&edge| homophone_eligible(bi, best_phi, edge))
-                .count();
-            let share = homophone_share(best_attn, cands);
-            // A deep slot is useful only when it can protect more than the shallow pool's
-            // eight backups; otherwise leave the slot available for another dense span.
-            if share < 0.95 && eligible > 8 {
-                dense_order.push((share, bi));
-            }
-        }
-        dense_order.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
         let mut ranked = Vec::new();
         for &bi in best_path {
             let bi_usize = bi as usize;
@@ -195,7 +144,6 @@ pub fn prune_dag_homophone_safe_with_protected(starts: &[u16], ends: &[u16], mar
             let best_phi = phi[bi_usize];
             let span_len = ends[bi_usize].saturating_sub(starts[bi_usize]);
             let best_attn = attn_marginals[bi_usize];
-            let best_homophone_share = homophone_share(best_attn, cands);
             let best_is_hira = surfaces.get(bi_usize).is_some_and(|s| is_pure_hiragana(s));
 
             // Skip forced homophone expansion ONLY for confident 1-char hiragana particles (e.g. の/は/を/が/に/て).
@@ -207,7 +155,13 @@ pub fn prune_dag_homophone_safe_with_protected(starts: &[u16], ends: &[u16], mar
             ranked.extend(cands
                 .iter()
                 .copied()
-                .filter(|&i| homophone_eligible(bi, best_phi, i)));
+                .filter(|&i| {
+                    let iu = i as usize;
+                    i != bi
+                        && (marginals[iu] >= config.min_hom_m
+                            || (has_regret && regret[iu] <= 14.0)
+                            || phi[iu] >= best_phi - 12.0)
+                }));
             ranked.sort_unstable_by(|&a, &b| {
                 let (au, bu) = (a as usize, b as usize);
                 if has_regret {
@@ -229,20 +183,7 @@ pub fn prune_dag_homophone_safe_with_protected(starts: &[u16], ends: &[u16], mar
                 // keep top 4 backups (ranked by exact whole-path regret) so true homophones survive.
                 4.min(extra_per_span)
             } else if !best_is_hira && span_len <= 4 && cands.len() >= 8 {
-                // Dense short homophone spans are the pruning failure mode exact verification cannot
-                // repair cheaply later. Protect genuinely uncertain ones deeply enough that the
-                // contextual DAG-LM, rather than the context-free pruner, chooses among the plausible
-                // spellings. Use the same-span share rather than the raw edge marginal: a low marginal
-                // caused by competing segmentation boundaries is not homophone uncertainty. Spans with a
-                // dominant same-span spelling only need a shallow backup pool.
-                let most_uncertain_dense = dense_order
-                    .first()
-                    .is_some_and(|&(_, edge)| edge == bi);
-                if best_homophone_share < 0.95 && most_uncertain_dense {
-                    extra_per_span.max(20)
-                } else {
-                    extra_per_span.max(8)
-                }
+                extra_per_span.max(8)
             } else {
                 extra_per_span
             };
@@ -437,190 +378,6 @@ mod tests {
         assert_eq!(dag.protected_homophones, vec![1, 2]);
         assert!(!dag.edges.contains(&3)); // dropped (4th homophone & below min_hom_m/phi_delta)
         assert!(!dag.edges.contains(&5)); // dropped (dead end at pos 1)
-    }
-
-    #[test]
-    fn dense_short_homophone_spans_are_protected_deeply() {
-        // Twenty backups survive on a dense short homophone span; the twenty-first does not.
-        let homophones = 22usize;
-        let mut starts = vec![0u16; homophones];
-        let mut ends = vec![2u16; homophones];
-        starts.push(2);
-        ends.push(3);
-        let mut marginals = vec![0.001f32; homophones];
-        let mut attn = vec![0.001f32; homophones];
-        let mut phi = vec![-2.0f32; homophones];
-        let mut regret: Vec<f32> = (1..=homophones).map(|i| i as f32).collect();
-        marginals[0] = 0.9;
-        attn[0] = 0.2;
-        phi[0] = -1.0;
-        regret[0] = 0.0;
-        for array in [&mut marginals, &mut attn] {
-            array.push(1.0);
-        }
-        phi.push(-1.0);
-        regret.push(0.0);
-        let best_path = [0u32, 22];
-        let surfaces = vec!["漢".to_string(); homophones + 1];
-        let dag = prune_dag_homophone_safe_with_protected(
-            &starts,
-            &ends,
-            &marginals,
-            &attn,
-            &phi,
-            &regret,
-            &best_path,
-            &[],
-            &surfaces,
-            3,
-            PruneConfig::default(),
-        );
-        for edge in 1..=20u32 {
-            assert!(dag.edges.contains(&edge), "missing homophone {edge}");
-        }
-        assert!(!dag.edges.contains(&21));
-        assert!(dag.edges.contains(&22));
-    }
-
-    #[test]
-    fn confident_dense_homophone_spans_use_a_shallow_backup_pool() {
-        // Confident dense spans keep eight backups rather than expanding the DAG-LM input deeply.
-        let homophones = 12usize;
-        let mut starts = vec![0u16; homophones];
-        let mut ends = vec![2u16; homophones];
-        starts.push(2);
-        ends.push(3);
-        let mut marginals = vec![0.001f32; homophones];
-        let mut attn = vec![0.001f32; homophones];
-        let mut phi = vec![-2.0f32; homophones];
-        let mut regret: Vec<f32> = (1..=homophones).map(|i| i as f32 + 7.5).collect();
-        marginals[0] = 0.9;
-        attn[0] = 0.98;
-        phi[0] = -1.0;
-        regret[0] = 0.0;
-        for array in [&mut marginals, &mut attn] {
-            array.push(1.0);
-        }
-        phi.push(-1.0);
-        regret.push(0.0);
-        let best_path = [0u32, 12];
-        let surfaces = vec!["漢".to_string(); homophones + 1];
-        let dag = prune_dag_homophone_safe_with_protected(
-            &starts,
-            &ends,
-            &marginals,
-            &attn,
-            &phi,
-            &regret,
-            &best_path,
-            &[],
-            &surfaces,
-            3,
-            PruneConfig::default(),
-        );
-        for edge in 1..=8u32 {
-            assert!(dag.edges.contains(&edge), "missing homophone {edge}");
-        }
-        assert!(!dag.edges.contains(&9));
-        assert!(dag.edges.contains(&12));
-    }
-
-    #[test]
-    fn deepest_dense_protection_goes_to_the_most_uncertain_span() {
-        // Two dense spans are both homophone-uncertain, but only the more uncertain first span gets
-        // the deep backup pool; the second stays shallow to bound DAG-LM cost.
-        let per_span = 22usize;
-        let total = per_span * 2;
-        let mut starts = vec![0u16; per_span];
-        starts.extend(vec![2u16; per_span]);
-        let mut ends = vec![2u16; per_span];
-        ends.extend(vec![4u16; per_span]);
-        let mut marginals = vec![0.001f32; total];
-        let mut attn = vec![0.001f32; total];
-        let mut phi = vec![-2.0f32; total];
-        let mut regret = vec![0.0f32; total];
-        for i in 1..per_span {
-            regret[i] = 8.0 + i as f32 * 0.1;
-            regret[per_span + i] = 8.0 + i as f32 * 0.1;
-        }
-        marginals[0] = 0.9;
-        marginals[per_span] = 0.9;
-        phi[0] = -1.0;
-        phi[per_span] = -1.0;
-        attn[0] = 0.05;
-        attn[per_span] = 0.15;
-        let best_path = [0u32, per_span as u32];
-        let surfaces = vec!["漢".to_string(); total];
-        let dag = prune_dag_homophone_safe_with_protected(
-            &starts,
-            &ends,
-            &marginals,
-            &attn,
-            &phi,
-            &regret,
-            &best_path,
-            &[],
-            &surfaces,
-            4,
-            PruneConfig::default(),
-        );
-        for edge in 1..=20u32 {
-            assert!(dag.edges.contains(&edge), "missing first-span homophone {edge}");
-        }
-        assert!(!dag.edges.contains(&21));
-        let second_best = per_span as u32;
-        for edge in second_best + 1..=second_best + 8 {
-            assert!(dag.edges.contains(&edge), "missing second-span homophone {edge}");
-        }
-        assert!(!dag.edges.contains(&(second_best + 9)));
-    }
-
-    #[test]
-    fn deep_protection_skips_spans_without_extra_usable_backups() {
-        // The first dense span is more uncertain but has only the shallow pool's eight usable backups,
-        // so the deep slot passes to the second span where additional backups can actually survive.
-        let first_len = 9usize;
-        let second_len = 22usize;
-        let total = first_len + second_len;
-        let mut starts = vec![0u16; first_len];
-        starts.extend(vec![2u16; second_len]);
-        let mut ends = vec![2u16; first_len];
-        ends.extend(vec![4u16; second_len]);
-        let mut marginals = vec![0.001f32; total];
-        let mut attn = vec![0.001f32; total];
-        let mut phi = vec![-2.0f32; total];
-        let mut regret = vec![8.0f32; total];
-        regret[0] = 0.0;
-        regret[first_len] = 0.0;
-        marginals[0] = 0.9;
-        marginals[first_len] = 0.9;
-        phi[0] = -1.0;
-        phi[first_len] = -1.0;
-        attn[0] = 0.01;
-        attn[first_len] = 0.15;
-        let best_path = [0u32, first_len as u32];
-        let surfaces = vec!["漢".to_string(); total];
-        let dag = prune_dag_homophone_safe_with_protected(
-            &starts,
-            &ends,
-            &marginals,
-            &attn,
-            &phi,
-            &regret,
-            &best_path,
-            &[],
-            &surfaces,
-            4,
-            PruneConfig::default(),
-        );
-        for edge in 1..=8u32 {
-            assert!(dag.edges.contains(&edge), "missing first-span homophone {edge}");
-        }
-        let second_best = first_len as u32;
-        for edge in second_best + 1..=second_best + 20 {
-            assert!(dag.edges.contains(&edge), "missing second-span homophone {edge}");
-        }
-        assert!(!dag.edges.contains(&(second_best + 21)));
     }
 
     #[test]

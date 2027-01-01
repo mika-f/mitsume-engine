@@ -1428,7 +1428,9 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
                     .map(|c| (c.text.clone(), c.clone()))
                     .collect();
                 let mut injected: Vec<Candidate> = Vec::new();
-                let budget = verification_finalists.saturating_sub(n);
+                let budget = verification_finalists
+                    .saturating_sub(n)
+                    .min(SUBSTITUTION_RESERVE);
 
                 span_options.sort_by(|a, b| b.1[0].0.total_cmp(&a.1[0].0));
                 span_options.truncate(SUBSTITUTION_SPANS);

@@ -131,6 +131,15 @@ pub fn prune_dag_homophone_safe_with_protected(starts: &[u16], ends: &[u16], mar
     let mut protected_homophones = Vec::new();
     let extra_per_span = config.k_hom.saturating_sub(1);
     if extra_per_span > 0 {
+        let homophone_eligible = |best_edge: u32, best_phi: f32, edge: u32| {
+            if edge == best_edge {
+                return false;
+            }
+            let iu = edge as usize;
+            marginals[iu] >= config.min_hom_m
+                || (has_regret && regret[iu] <= 14.0)
+                || phi[iu] >= best_phi - 12.0
+        };
         let homophone_share = |best_attn: f32, cands: &[u32]| {
             let same_span_attn: f32 = cands
                 .iter()
@@ -159,8 +168,15 @@ pub fn prune_dag_homophone_safe_with_protected(starts: &[u16], ends: &[u16], mar
                 continue;
             }
             let best_attn = attn_marginals[bi_usize];
+            let best_phi = phi[bi_usize];
+            let eligible = cands
+                .iter()
+                .filter(|&&edge| homophone_eligible(bi, best_phi, edge))
+                .count();
             let share = homophone_share(best_attn, cands);
-            if share < 0.95 {
+            // A deep slot is useful only when it can protect more than the shallow pool's
+            // eight backups; otherwise leave the slot available for another dense span.
+            if share < 0.95 && eligible > 8 {
                 dense_order.push((share, bi));
             }
         }
@@ -191,13 +207,7 @@ pub fn prune_dag_homophone_safe_with_protected(starts: &[u16], ends: &[u16], mar
             ranked.extend(cands
                 .iter()
                 .copied()
-                .filter(|&i| {
-                    let iu = i as usize;
-                    i != bi
-                        && (marginals[iu] >= config.min_hom_m
-                            || (has_regret && regret[iu] <= 14.0)
-                            || phi[iu] >= best_phi - 12.0)
-                }));
+                .filter(|&i| homophone_eligible(bi, best_phi, i)));
             ranked.sort_unstable_by(|&a, &b| {
                 let (au, bu) = (a as usize, b as usize);
                 if has_regret {
@@ -563,6 +573,54 @@ mod tests {
             assert!(dag.edges.contains(&edge), "missing second-span homophone {edge}");
         }
         assert!(!dag.edges.contains(&(second_best + 9)));
+    }
+
+    #[test]
+    fn deep_protection_skips_spans_without_extra_usable_backups() {
+        // The first dense span is more uncertain but has only the shallow pool's eight usable backups,
+        // so the deep slot passes to the second span where additional backups can actually survive.
+        let first_len = 9usize;
+        let second_len = 22usize;
+        let total = first_len + second_len;
+        let mut starts = vec![0u16; first_len];
+        starts.extend(vec![2u16; second_len]);
+        let mut ends = vec![2u16; first_len];
+        ends.extend(vec![4u16; second_len]);
+        let mut marginals = vec![0.001f32; total];
+        let mut attn = vec![0.001f32; total];
+        let mut phi = vec![-2.0f32; total];
+        let mut regret = vec![8.0f32; total];
+        regret[0] = 0.0;
+        regret[first_len] = 0.0;
+        marginals[0] = 0.9;
+        marginals[first_len] = 0.9;
+        phi[0] = -1.0;
+        phi[first_len] = -1.0;
+        attn[0] = 0.01;
+        attn[first_len] = 0.15;
+        let best_path = [0u32, first_len as u32];
+        let surfaces = vec!["漢".to_string(); total];
+        let dag = prune_dag_homophone_safe_with_protected(
+            &starts,
+            &ends,
+            &marginals,
+            &attn,
+            &phi,
+            &regret,
+            &best_path,
+            &[],
+            &surfaces,
+            4,
+            PruneConfig::default(),
+        );
+        for edge in 1..=8u32 {
+            assert!(dag.edges.contains(&edge), "missing first-span homophone {edge}");
+        }
+        let second_best = first_len as u32;
+        for edge in second_best + 1..=second_best + 20 {
+            assert!(dag.edges.contains(&edge), "missing second-span homophone {edge}");
+        }
+        assert!(!dag.edges.contains(&(second_best + 21)));
     }
 
     #[test]

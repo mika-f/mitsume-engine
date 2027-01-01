@@ -104,6 +104,7 @@ const HOMOPHONE_SUBSTITUTIONS: usize = 3;
 const BINARY_SPLIT_SUBSTITUTIONS: usize = 8;
 const SUBSTITUTION_SPANS: usize = 5;
 const SUBSTITUTION_CRF_GAP: f32 = 8.0;
+const SUBSTITUTION_RESERVE: usize = 2;
 
 /// Extracts the last `max_chars` Unicode scalars of `context`.
 pub fn tail_context(context: &str, max_chars: usize) -> &str {
@@ -1409,6 +1410,11 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
             }
 
             if !span_options.is_empty() {
+                // A wide long-sentence K-best can otherwise consume the whole exact-verification
+                // pool, leaving no room for the reach this pass exists to add. Keep the total pool
+                // unchanged, but reserve a small part of it when substitutions are available.
+                let fused_n = n;
+                n = n.min(verification_finalists.saturating_sub(SUBSTITUTION_RESERVE).max(2));
                 let mut seen: std::collections::HashSet<String> =
                     bi_fused[..n].iter().map(|c| c.text.clone()).collect();
                 let existing: FxHashMap<String, Candidate> = bi_fused
@@ -1465,13 +1471,22 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
 
                 if !injected.is_empty() {
                     // K-best spellings past the finalists move down, and no spelling appears twice.
+                    // If fewer substitutions survive validation than the reserve, refill the exact
+                    // pool with the next fused spellings rather than leaving verification slots empty.
                     let mut tail = bi_fused.split_off(n);
                     tail.retain(|c| !seen.contains(&c.text));
+                    let refill = verification_finalists
+                        .saturating_sub(n + injected.len())
+                        .min(tail.len());
+                    let refill: Vec<_> = tail.drain(..refill).collect();
                     bi_fused.extend(injected);
+                    bi_fused.extend(refill);
                     n = bi_fused.len();
                     bi_fused.extend(tail);
                     // They are the conversion's candidates too: the caller splits and edits them by `order`.
                     conv.set_candidates(bi_fused.clone());
+                } else {
+                    n = fused_n;
                 }
             }
         }

@@ -841,6 +841,19 @@ pub struct RuntimeTiming {
     pub total: Duration,
 }
 
+/// Conversion output together with the three-tier metadata needed to interpret candidate scores.
+pub struct DetailedConversion {
+    pub candidates: Vec<Candidate>,
+    pub conversion: Conversion,
+    /// Mapping from output candidates to `conversion.candidates()` after exact reranking.
+    pub order: Option<Vec<usize>>,
+    /// Number of candidates rescored by exact verification; they are emitted before unverified candidates.
+    pub exact_count: usize,
+    /// Whether each pre-rerank candidate in `conversion.candidates()` has a fused DAG-LM score measured for that
+    /// candidate's own path. Injected substitutions and preserved English/user fallback entries are false.
+    pub fused_score_measured: Vec<bool>,
+}
+
 pub struct GgmlRuntime {
     pub model_name: String,
     pub engine: Engine<GgmlPruner>,
@@ -1044,6 +1057,11 @@ impl GgmlRuntime {
     }
 
     pub fn convert(&mut self, context: &str, reading: &str, limit: usize) -> Result<(Vec<Candidate>, Conversion), String> {
+        let detailed = self.convert_detailed(context, reading, limit)?;
+        Ok((detailed.candidates, detailed.conversion))
+    }
+
+    pub fn convert_detailed(&mut self, context: &str, reading: &str, limit: usize) -> Result<DetailedConversion, String> {
         let t_total = Instant::now();
         let mut conv = self.engine.open(context, reading, limit).map_err(|e| e.to_string())?;
         let pruner_dur = t_total.elapsed();
@@ -1057,7 +1075,14 @@ impl GgmlRuntime {
                 lm_fuse: Duration::ZERO,
                 total: t_total.elapsed(),
             };
-            return Ok((cands, conv));
+            let fused_score_measured = vec![false; conv.candidates().len()];
+            return Ok(DetailedConversion {
+                candidates: cands,
+                conversion: conv,
+                order: None,
+                exact_count: 0,
+                fused_score_measured,
+            });
         }
 
         let tt = ThreeTierConfig::default();
@@ -1088,7 +1113,13 @@ impl GgmlRuntime {
             lm_fuse: out.fuse_time,
             total: t_total.elapsed(),
         };
-        Ok((out.candidates, conv))
+        Ok(DetailedConversion {
+            candidates: out.candidates,
+            conversion: conv,
+            order: out.order,
+            exact_count: out.exact_count,
+            fused_score_measured: out.fused_score_measured,
+        })
     }
 
     /// Resets the sliding-window prefix promoter (call on commit / cancel / cursor jump).

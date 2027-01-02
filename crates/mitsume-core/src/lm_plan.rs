@@ -96,6 +96,16 @@ impl Default for ThreeTierConfig {
     }
 }
 
+/// Exact verification is dense attention over the candidate prefix trie, so its cost grows with
+/// candidates times sentence length. Keep the total exact-verification pool bounded and reserve
+/// only a small part of it for full-lattice substitutions.
+const VERIFICATION_FINALISTS: usize = 8;
+const HOMOPHONE_SUBSTITUTIONS: usize = 3;
+const BINARY_SPLIT_SUBSTITUTIONS: usize = 8;
+const SUBSTITUTION_SPANS: usize = 5;
+const SUBSTITUTION_CRF_GAP: f32 = 8.0;
+const SUBSTITUTION_RESERVE: usize = 2;
+
 /// Extracts the last `max_chars` Unicode scalars of `context`.
 pub fn tail_context(context: &str, max_chars: usize) -> &str {
     if max_chars == 0 || context.is_empty() {
@@ -1064,6 +1074,12 @@ pub struct ThreeTierOutput {
     /// Mapping from each index in `candidates` to its index in `Conversion::candidates()` (for segment editing after
     /// Tier-3 reranking). `None` means identity (`i -> i`).
     pub order: Option<Vec<usize>>,
+    /// Number of candidates rescored by exact verification; they are emitted before unverified candidates.
+    pub exact_count: usize,
+    /// For each candidate in `Conversion::candidates()`, whether `score` is the fused DAG-LM score measured for
+    /// that candidate's own path. Injected substitutions and preserved English/user fallback entries use inherited
+    /// or ordering placeholder scores, so their entries are false.
+    pub fused_score_measured: Vec<bool>,
     pub fwd_time: Duration,
     pub rev_time: Duration,
     pub fuse_time: Duration,
@@ -1087,6 +1103,8 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
         return Ok(ThreeTierOutput {
             candidates: Vec::new(),
             order: None,
+            exact_count: 0,
+            fused_score_measured: Vec::new(),
             fwd_time: Duration::ZERO,
             rev_time: Duration::ZERO,
             fuse_time: Duration::ZERO,
@@ -1118,6 +1136,8 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
         return Ok(ThreeTierOutput {
             candidates: cands,
             order: None,
+            exact_count: 0,
+            fused_score_measured: vec![false; conv.candidates().len()],
             fwd_time: Duration::ZERO,
             rev_time: Duration::ZERO,
             fuse_time: Duration::ZERO,
@@ -1203,14 +1223,15 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
     };
     fwd_time += t0.elapsed();
 
-    // Long-sentence & empty-context adaptive Tier-2/Tier-3 scaling:
-    // - Short sentences (<20 active kana) keep exact default `max_finalists=5` & `finalist_gap=6.0` (zero latency overhead).
-    // - Long multi-clause sentences (>=20 active kana) expand Tier-3 finalist pool to 12 (`gap=8.0`) + Uncertain-Span
-    //   Cartesian Product injection to prevent Top-5 beam starvation across independent uncertain spans.
+    // Keep short-sentence K-best narrow and reserve the bounded exact-verification pool for
+    // full-lattice substitutions below. Long multi-clause sentences keep the established wider
+    // finalist pool: their independent uncertain spans starve a narrow beam before substitution
+    // generation ever sees the right spelling.
     // - When there is no left context (`eff_context.is_empty()`), Forward LM scores the sentence start blind, so we
     //   slightly elevate Reverse LM weight to `max(cfg.rw, 0.55)` for balanced bidirectional disambiguation.
     let is_long = active_len >= 20;
     let eff_max_finalists = if is_long { cfg.max_finalists.max(12) } else { cfg.max_finalists };
+    let verification_finalists = eff_max_finalists.max(VERIFICATION_FINALISTS);
     let eff_finalist_gap = if is_long { cfg.finalist_gap.max(8.0) } else { cfg.finalist_gap };
     let eff_rw: f32 = if eff_context.is_empty() && cfg.rw > 0.0 {
         cfg.rw.max(0.55)
@@ -1222,11 +1243,11 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
     let has_rev = lm.has_reverse() && eff_rw != 0.0;
     let has_exact = cfg.verify_gate > 0.0;
 
-    let run_fuse = |conv: &mut Conversion, pot: &DagPotentials, fuse_time: &mut Duration| -> Result<Vec<Candidate>> {
+    let run_fuse = |conv: &mut Conversion, pot: &DagPotentials, fuse_time: &mut Duration| -> Result<(Vec<Candidate>, Vec<bool>)> {
         let lifted = (bridge_cut > 0 && bridge_cut < lattice_len).then(|| lift_potentials(pot));
         let pot = lifted.as_ref().unwrap_or(pot);
         let tf = Instant::now();
-        let res = engine.fuse_dag_lm(
+        let res = engine.fuse_dag_lm_with_provenance(
             conv,
             &pot.bos,
             &pot.unary,
@@ -1243,13 +1264,14 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
 
     let run_tier3 = |conv: &mut Conversion,
                      mut bi_fused: Vec<Candidate>,
+                     mut fused_score_measured: Vec<bool>,
                      fwd_time: &mut Duration,
                      rev_time: &mut Duration,
                      lm: &mut L|
-     -> Result<(Vec<Candidate>, Option<Vec<usize>>)> {
+     -> Result<(Vec<Candidate>, Option<Vec<usize>>, usize, Vec<bool>)> {
         if bi_fused.len() < 2 || bi_fused[0].user {
             bi_fused.truncate(limit);
-            return Ok((bi_fused, None));
+            return Ok((bi_fused, None, 0, fused_score_measured));
         }
         let cap_n = bi_fused.len().min(eff_max_finalists.max(2));
         let top_score = bi_fused[0].score;
@@ -1257,74 +1279,269 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
         while n < cap_n && (top_score - bi_fused[n].score) <= eff_finalist_gap {
             n += 1;
         }
-        // Long-sentence Uncertain-Span Cartesian Product augmentation:
-        // On long sentences (>=20 active kana) with 2-3 independent uncertain spans, K-best beam can starve the global
-        // optimum. Splice top-2 alternatives on up to 3 uncertain spans of bi_fused[0] into Exact Tier-3 verification.
-        if is_long && !bi_fused[0].path.is_empty() {
-            if let (Some(dag), Some(fm)) = (conv.pruned_dag(), conv.fused_marginals()) {
-                let top_path = &bi_fused[0].path;
-                let mut span_alts: Vec<(usize, u32, f32)> = Vec::new();
-                for (p_idx, &best_e) in top_path.iter().enumerate() {
-                    let (bs, be, _) = conv.lattice_edge_info(best_e);
-                    let mut best_alt: Option<(u32, f32)> = None;
-                    for (di, &de) in dag.edges.iter().enumerate() {
-                        if de == best_e {
-                            continue;
-                        }
-                        let (ds, de_end, _) = conv.lattice_edge_info(de);
-                        if ds == bs && de_end == be && fm[di] >= 0.06 {
-                            if best_alt.map_or(true, |(_, cur)| fm[di] > cur) {
-                                best_alt = Some((de, fm[di]));
-                            }
-                        }
-                    }
-                    if let Some((alt_e, alt_m)) = best_alt {
-                        span_alts.push((p_idx, alt_e, alt_m));
+        // Candidate-reach augmentation: exact verification cannot choose a spelling that K-best never reaches,
+        // and pruning can be overconfident on dense homophone spans. Build a bounded pool of full-lattice
+        // substitutions around the best fused path: same-span homophones plus binary resegmentations of a span
+        // (for example a long noun hiding particle+noun or compound+noun boundaries). Rank those substitutions
+        // by the exact semi-Markov CRF score of the whole resulting sentence, then verify the best of them with
+        // the character LM. This relaxes pruning only where verification can still reject the alternative.
+        if !bi_fused[0].path.is_empty() {
+            let top_path = &bi_fused[0].path;
+            let top_crf = engine.crf_path_score(conv, top_path);
+            let lattice_len = conv.lattice_len();
+            let edge_count = conv.lattice_edge_count();
+            let mut by_start: Vec<Vec<(usize, u32)>> = vec![Vec::new(); lattice_len + 1];
+            for edge in 0..edge_count as u32 {
+                let (s, e, _) = conv.lattice_edge_info(edge);
+                if s <= lattice_len && e <= lattice_len {
+                    by_start[s].push((e, edge));
+                }
+            }
+
+            fn substituted_path(top_path: &[u32], replacements: &[(usize, Vec<u32>)]) -> Vec<u32> {
+                let mut p = top_path.to_vec();
+                let mut ordered: Vec<(usize, &[u32])> = replacements
+                    .iter()
+                    .map(|(at, repl)| (*at, repl.as_slice()))
+                    .collect();
+                ordered.sort_by(|a, b| b.0.cmp(&a.0));
+                for (at, repl) in ordered {
+                    p.splice(at..=at, repl.iter().copied());
+                }
+                p
+            }
+
+            fn valid_injected_path(conv: &Conversion, p: &[u32]) -> bool {
+                if conv.words().is_some_and(|words| {
+                    p.windows(2)
+                        .any(|pair| words[pair[0] as usize] && words[pair[1] as usize])
+                }) {
+                    return false;
+                }
+                !conv.path_needs_bracket_rewrite(p)
+            }
+
+            fn inject_path(
+                conv: &Conversion,
+                existing: &FxHashMap<String, Candidate>,
+                already_verified: &std::collections::HashSet<String>,
+                seen: &mut std::collections::HashSet<String>,
+                injected: &mut Vec<Candidate>,
+                top_score: f32,
+                p: Vec<u32>,
+            ) {
+                if !valid_injected_path(conv, &p) {
+                    return;
+                }
+                let mut txt = String::new();
+                for &e in &p {
+                    txt.push_str(conv.lattice_edge_info(e).2);
+                }
+                if already_verified.contains(&txt) {
+                    return;
+                }
+                if seen.insert(txt.clone()) {
+                    let has_user_edge = p
+                        .iter()
+                        .any(|&e| conv.user_edges().get(e as usize).copied().unwrap_or(false));
+                    let has_word_edge = conv.words().is_some_and(|words| {
+                        p.iter().any(|&e| words.get(e as usize).copied().unwrap_or(false))
+                    });
+                    let mut candidate = existing.get(&txt).cloned().unwrap_or(Candidate {
+                        text: txt,
+                        score: top_score - 1.0,
+                        path: Vec::new(),
+                        user: false,
+                        english: false,
+                        partial: false,
+                        sign: false,
+                    });
+                    candidate.user |= has_user_edge;
+                    candidate.english |= has_word_edge;
+                    candidate.path = p;
+                    injected.push(candidate);
+                }
+            }
+
+            let mut span_options: Vec<(usize, Vec<(f32, Vec<u32>)>)> = Vec::new();
+            for (p_idx, &best_e) in top_path.iter().enumerate() {
+                let (bs, be, best_surface) = conv.lattice_edge_info(best_e);
+                if bs >= be || be > lattice_len {
+                    continue;
+                }
+                // One-kana particles attract endless bogus homophones; pruning already refuses to expand them.
+                if be - bs == 1
+                    && best_surface
+                        .chars()
+                        .all(|c| ('\u{3041}'..='\u{3096}').contains(&c) || c == 'ー')
+                {
+                    continue;
+                }
+                let mut substitutions: Vec<(f32, Vec<u32>)> = Vec::new();
+
+                // Same-span homophones. Exact verification only needs a shallow backup pool for
+                // spellings crowded out of K-best; deep dense-span expansion in the pruned DAG is
+                // too expensive in live conversion.
+                let mut homophones: Vec<(f32, u32)> = Vec::new();
+                for &(end, edge) in &by_start[bs] {
+                    if end == be && edge != best_e {
+                        homophones.push((conv.lattice_edge_score(edge), edge));
                     }
                 }
-                span_alts.sort_by(|a, b| b.2.total_cmp(&a.2));
-                span_alts.truncate(3);
-                if !span_alts.is_empty() {
-                    let mut seen: std::collections::HashSet<String> =
-                        bi_fused[..n].iter().map(|c| c.text.clone()).collect();
-                    let m = span_alts.len();
-                    let mut injected: Vec<Candidate> = Vec::new();
-                    for mask in 1usize..(1usize << m) {
-                        if n + injected.len() >= eff_max_finalists.max(12) {
-                            break;
-                        }
-                        let mut p = top_path.clone();
-                        for bit in 0..m {
-                            if (mask & (1 << bit)) != 0 {
-                                p[span_alts[bit].0] = span_alts[bit].1;
+                homophones.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                homophones.truncate(HOMOPHONE_SUBSTITUTIONS);
+                for (_, edge) in homophones {
+                    let score = engine.crf_substituted_edge_score(
+                        conv,
+                        top_crf,
+                        top_path,
+                        p_idx,
+                        &[edge],
+                    );
+                    if top_crf - score <= SUBSTITUTION_CRF_GAP {
+                        substitutions.push((score, vec![edge]));
+                    }
+                }
+
+                // Binary resegmentations. Long homophone spans often conceal a productive two-part boundary;
+                // keep only the locally plausible few before scoring them as whole sentences.
+                if be - bs >= 2 {
+                    let mut splits: Vec<(f32, Vec<u32>)> = Vec::new();
+                    for cut in (bs + 1)..be {
+                        for &(a_end, a) in &by_start[bs] {
+                            if a_end != cut {
+                                continue;
+                            }
+                            for &(b_end, b) in &by_start[cut] {
+                                if b_end == be {
+                                    let local =
+                                        conv.lattice_edge_score(a) + conv.lattice_edge_score(b);
+                                    splits.push((local, vec![a, b]));
+                                }
                             }
                         }
-                        let mut txt = String::new();
-                        for &e in &p {
-                            txt.push_str(conv.lattice_edge_info(e).2);
-                        }
-                        if seen.insert(txt.clone()) {
-                            injected.push(Candidate {
-                                text: txt,
-                                score: top_score - 1.0,
-                                path: p,
-                                user: false,
-                                english: false,
-                                partial: false,
-                                sign: false,
-                            });
+                    }
+                    splits.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    splits.truncate(BINARY_SPLIT_SUBSTITUTIONS);
+                    for (_, repl) in splits {
+                        let score = engine.crf_substituted_edge_score(
+                            conv,
+                            top_crf,
+                            top_path,
+                            p_idx,
+                            &repl,
+                        );
+                        // Resegmentations pay a structural CRF penalty even when contextually right,
+                        // so they get a wider allowance than same-span homophones; wholly implausible
+                        // splits still stay out of the small exact-verification reserve.
+                        if top_crf - score <= SUBSTITUTION_CRF_GAP * 2.0 {
+                            substitutions.push((score, repl));
                         }
                     }
-                    if !injected.is_empty() {
-                        // One the K-best has past the finalists moves up: no spelling is there twice.
-                        let mut tail = bi_fused.split_off(n);
-                        tail.retain(|c| !seen.contains(&c.text));
-                        bi_fused.extend(injected);
-                        n = bi_fused.len();
-                        bi_fused.extend(tail);
-                        // They are the conversion's candidates too: the caller splits and edits them by `order`.
-                        conv.set_candidates(bi_fused.clone());
+                }
+
+                substitutions.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                if !substitutions.is_empty() {
+                    span_options.push((p_idx, substitutions));
+                }
+            }
+
+            if !span_options.is_empty() {
+                // A wide long-sentence K-best can otherwise consume the bounded exact-verification
+                // pool, leaving no room for the reach this pass exists to add. Keep the pool capped at
+                // `verification_finalists`, but reserve a small part of it when substitutions are available.
+                let fused_n = n;
+                let already_verified: std::collections::HashSet<String> =
+                    bi_fused[..fused_n].iter().map(|c| c.text.clone()).collect();
+                n = n.min(verification_finalists.saturating_sub(SUBSTITUTION_RESERVE).max(2));
+                let mut seen: std::collections::HashSet<String> =
+                    bi_fused[..n].iter().map(|c| c.text.clone()).collect();
+                let existing: FxHashMap<String, Candidate> = bi_fused
+                    .iter()
+                    .map(|c| (c.text.clone(), c.clone()))
+                    .collect();
+                let mut injected: Vec<Candidate> = Vec::new();
+                let budget = verification_finalists
+                    .saturating_sub(n)
+                    .min(SUBSTITUTION_RESERVE);
+
+                span_options.sort_by(|a, b| b.1[0].0.total_cmp(&a.1[0].0));
+                span_options.truncate(SUBSTITUTION_SPANS);
+
+                // Single substitutions first, globally by whole-sentence CRF score: one wrong span is the common
+                // case, and this keeps backup homophones and competing segmentations in contention
+                // without a per-span quota.
+                let mut all: Vec<(f32, usize, Vec<u32>)> = Vec::new();
+                for (p_idx, substitutions) in &span_options {
+                    for (score, repl) in substitutions {
+                        all.push((*score, *p_idx, repl.clone()));
                     }
+                }
+                all.sort_by(|a, b| {
+                    b.0.total_cmp(&a.0)
+                        .then_with(|| a.1.cmp(&b.1))
+                        .then_with(|| a.2.cmp(&b.2))
+                });
+                for (_, p_idx, repl) in all {
+                    if injected.len() >= budget {
+                        break;
+                    }
+                    let p = substituted_path(top_path, &[(p_idx, repl)]);
+                    inject_path(conv, &existing, &already_verified, &mut seen, &mut injected, top_score, p);
+                }
+
+                // Only after the single substitutions, combine the best alternative of independent uncertain spans.
+                let m = span_options.len();
+                for mask in 1usize..(1usize << m) {
+                    if injected.len() >= budget {
+                        break;
+                    }
+                    if mask.count_ones() < 2 {
+                        continue;
+                    }
+                    let mut replacements = Vec::new();
+                    for bit in 0..m {
+                        if (mask & (1 << bit)) != 0 {
+                            replacements
+                                .push((span_options[bit].0, span_options[bit].1[0].1.clone()));
+                        }
+                    }
+                    let p = substituted_path(top_path, &replacements);
+                    inject_path(conv, &existing, &already_verified, &mut seen, &mut injected, top_score, p);
+                }
+
+                if !injected.is_empty() {
+                    // K-best spellings past the finalists move down, and no spelling appears twice.
+                    // If fewer substitutions survive validation than the reserve, refill the exact
+                    // pool with the next fused spellings rather than leaving verification slots empty.
+                    let tail = bi_fused.split_off(n);
+                    let tail_measured = fused_score_measured.split_off(n);
+                    let mut kept_tail = Vec::with_capacity(tail.len());
+                    let mut kept_tail_measured = Vec::with_capacity(tail.len());
+                    for (candidate, measured) in tail.into_iter().zip(tail_measured) {
+                        if !seen.contains(&candidate.text) {
+                            kept_tail.push(candidate);
+                            kept_tail_measured.push(measured);
+                        }
+                    }
+                    let refill = verification_finalists
+                        .saturating_sub(n + injected.len())
+                        .min(fused_n - n)
+                        .min(kept_tail.len());
+                    let refill_measured: Vec<_> = kept_tail_measured.drain(..refill).collect();
+                    let refill: Vec<_> = kept_tail.drain(..refill).collect();
+                    let injected_len = injected.len();
+                    bi_fused.extend(injected);
+                    fused_score_measured.extend(std::iter::repeat(false).take(injected_len));
+                    bi_fused.extend(refill);
+                    fused_score_measured.extend(refill_measured);
+                    n = bi_fused.len();
+                    bi_fused.extend(kept_tail);
+                    fused_score_measured.extend(kept_tail_measured);
+                    // They are the conversion's candidates too: the caller splits and edits them by `order`.
+                    conv.set_candidates(bi_fused.clone());
+                } else {
+                    n = fused_n;
                 }
             }
         }
@@ -1394,11 +1611,12 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
         }
         out.truncate(limit);
         order.truncate(limit);
-        Ok((out, Some(order)))
+        let exact_count = n.min(out.len());
+        Ok((out, Some(order), exact_count, fused_score_measured))
     };
 
-    let (candidates, order) = if has_rev && cfg.rev_gate.is_finite() {
-        let fwd_fused = run_fuse(conv, &sub_pot, &mut fuse_time)?;
+    let (candidates, order, exact_count, fused_score_measured) = if has_rev && cfg.rev_gate.is_finite() {
+        let (fwd_fused, fwd_measured) = run_fuse(conv, &sub_pot, &mut fuse_time)?;
         let fwd_margin = if fwd_fused.len() >= 2 {
             fwd_fused[0].score - fwd_fused[1].score
         } else {
@@ -1417,23 +1635,23 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
             rev_time += tr.elapsed();
             sub_pot.add_reverse(&rpot, eff_rw);
 
-            let bi_fused = run_fuse(conv, &sub_pot, &mut fuse_time)?;
+            let (bi_fused, bi_measured) = run_fuse(conv, &sub_pot, &mut fuse_time)?;
             let bi_margin = if bi_fused.len() >= 2 {
                 bi_fused[0].score - bi_fused[1].score
             } else {
                 f32::INFINITY
             };
             if has_exact && bi_margin < cfg.verify_gate {
-                run_tier3(conv, bi_fused, &mut fwd_time, &mut rev_time, lm)?
+                run_tier3(conv, bi_fused, bi_measured, &mut fwd_time, &mut rev_time, lm)?
             } else {
                 let mut out = bi_fused;
                 out.truncate(limit);
-                (out, None)
+                (out, None, 0, bi_measured)
             }
         } else {
             let mut out = fwd_fused;
             out.truncate(limit);
-            (out, None)
+            (out, None, 0, fwd_measured)
         }
     } else {
         if has_rev {
@@ -1448,24 +1666,26 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
             rev_time += tr.elapsed();
             sub_pot.add_reverse(&rpot, eff_rw);
         }
-        let bi_fused = run_fuse(conv, &sub_pot, &mut fuse_time)?;
+        let (bi_fused, bi_measured) = run_fuse(conv, &sub_pot, &mut fuse_time)?;
         let bi_margin = if bi_fused.len() >= 2 {
             bi_fused[0].score - bi_fused[1].score
         } else {
             f32::INFINITY
         };
         if has_exact && bi_margin < cfg.verify_gate {
-            run_tier3(conv, bi_fused, &mut fwd_time, &mut rev_time, lm)?
+            run_tier3(conv, bi_fused, bi_measured, &mut fwd_time, &mut rev_time, lm)?
         } else {
             let mut out = bi_fused;
             out.truncate(limit);
-            (out, None)
+            (out, None, 0, bi_measured)
         }
     };
 
     Ok(ThreeTierOutput {
         candidates,
         order,
+        exact_count,
+        fused_score_measured,
         fwd_time,
         rev_time,
         fuse_time,
@@ -1562,6 +1782,8 @@ mod tests {
             let fused = run_three_tier(&engine, &mut conversion, "", limit, ThreeTierConfig::default(),
                                        &mut ForwardDagCache::default(), &mut FakeLm { vocab: vocab() }).unwrap();
             assert!(fused.candidates[0].text.contains("感じ変換"), "{:?}", fused.candidates[0].text);
+            assert!(fused.exact_count <= fused.candidates.len(), "limit {limit}: exact count past returned candidates");
+            assert_eq!(fused.fused_score_measured.len(), conversion.candidates().len(), "limit {limit}");
             let texts: std::collections::HashSet<&str> = fused.candidates.iter().map(|c| c.text.as_str()).collect();
             assert_eq!(texts.len(), fused.candidates.len(), "limit {limit}: a spelling is there twice");
             for (i, candidate) in fused.candidates.iter().enumerate() {

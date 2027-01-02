@@ -389,6 +389,16 @@ impl Conversion {
         (self.starts[e] as usize, self.ends[e] as usize, &self.surfaces[e])
     }
 
+    /// Number of edges in the conversion's full lattice.
+    pub(crate) fn lattice_edge_count(&self) -> usize {
+        self.surfaces.len()
+    }
+
+    /// The pruner's unary score of a full-lattice edge.
+    pub(crate) fn lattice_edge_score(&self, edge: u32) -> f32 {
+        self.phi.get(edge as usize).copied().unwrap_or(0.0)
+    }
+
     /// Number of positions in this conversion's lattice (`0..=lattice_len()`).
     pub fn lattice_len(&self) -> usize {
         self.length
@@ -732,11 +742,57 @@ impl Conversion {
         stack
     }
 
+    /// The closing bracket edge `e` should become immediately after `stack`, when its one-character reading
+    /// infers a bracket width different from the edge's own spelling.
+    fn inferred_closing_bracket(&self, e: u32, stack: &brackets::BracketStack, reading_chars: &[char]) -> Option<char> {
+        let eu = e as usize;
+        let (s, t) = (self.starts[eu] as usize, self.ends[eu] as usize);
+        self.whole_reading_span(s, t).and_then(|(rs, re)| {
+            if re != rs + 1 {
+                return None;
+            }
+            let rc = *reading_chars.get(rs)?;
+            let mut surf_chars = self.surfaces[eu].chars();
+            let sc = surf_chars.next()?;
+            if surf_chars.next().is_some() || sc != rc {
+                return None;
+            }
+            stack.expected_close_for(rc).filter(|&close| close != rc)
+        })
+    }
+
+    /// Whether `path` still has a closing-bracket edge `rewrite_closing_brackets` would change.
+    pub(crate) fn path_needs_bracket_rewrite(&self, path: &[u32]) -> bool {
+        if path.is_empty() || !self.reading.contains(['」', '）']) {
+            return false;
+        }
+        let reading_chars: Vec<char> = self.reading.chars().collect();
+        let mut stack = self.context_brackets.clone();
+        for &e in path {
+            if self.inferred_closing_bracket(e, &stack, &reading_chars).is_some() {
+                return true;
+            }
+            stack.push_str(&self.surfaces[e as usize]);
+        }
+        false
+    }
+
     /// Rewrites closing-bracket edges (`」` / `）`) in every whole candidate to match the innermost unmatched opening
     /// bracket from `context_brackets` and earlier edges in the candidate's own path.
     fn rewrite_closing_brackets(&mut self) {
+        self.rewrite_closing_brackets_inner(None);
+    }
+
+    fn rewrite_closing_brackets_with_provenance(&mut self, provenance: &mut Vec<bool>) {
+        self.rewrite_closing_brackets_inner(Some(provenance));
+    }
+
+    fn rewrite_closing_brackets_inner(&mut self, provenance: Option<&mut Vec<bool>>) {
         if self.candidates.is_empty() || !self.reading.contains(['」', '）']) {
             return;
+        }
+        if let Some(flags) = provenance.as_ref() {
+            assert_eq!(flags.len(), self.candidates.len(), "candidate provenance must align before bracket rewriting");
         }
         let reading_chars: Vec<char> = self.reading.chars().collect();
         let mut candidates = std::mem::take(&mut self.candidates);
@@ -748,18 +804,7 @@ impl Conversion {
             for &e in &cand.path {
                 let eu = e as usize;
                 let (s, t) = (self.starts[eu] as usize, self.ends[eu] as usize);
-                let inferred = self.whole_reading_span(s, t).and_then(|(rs, re)| {
-                    if re != rs + 1 {
-                        return None;
-                    }
-                    let rc = *reading_chars.get(rs)?;
-                    let mut surf_chars = self.surfaces[eu].chars();
-                    let sc = surf_chars.next()?;
-                    if surf_chars.next().is_some() || sc != rc {
-                        return None;
-                    }
-                    stack.expected_close_for(rc).filter(|&close| close != rc)
-                });
+                let inferred = self.inferred_closing_bracket(e, &stack, &reading_chars);
                 if let Some(close) = inferred {
                     let phi = self.phi[eu] + SYMBOL_ALT_MARGIN;
                     let edge = self.ensure_symbol_edge(s, t, e, &close.to_string(), phi);
@@ -779,7 +824,20 @@ impl Conversion {
         }
         if any_changed {
             let mut seen = FxHashSet::default();
-            candidates.retain(|c| seen.insert(c.text.clone()));
+            if let Some(flags) = provenance {
+                let mut kept_candidates = Vec::with_capacity(candidates.len());
+                let mut kept_flags = Vec::with_capacity(candidates.len());
+                for (candidate, measured) in candidates.into_iter().zip(flags.iter().copied()) {
+                    if seen.insert(candidate.text.clone()) {
+                        kept_candidates.push(candidate);
+                        kept_flags.push(measured);
+                    }
+                }
+                candidates = kept_candidates;
+                *flags = kept_flags;
+            } else {
+                candidates.retain(|c| seen.insert(c.text.clone()));
+            }
         }
         self.candidates = candidates;
     }
@@ -1872,6 +1930,70 @@ impl<B: Backend> Engine<B> {
         score
     }
 
+    /// Score a path that replaces one edge of a previously scored path, recomputing only the
+    /// local unary and transition terms. This is the same semi-Markov CRF score as
+    /// `crf_path_score` on the substituted path, but costs O(rank) per boundary instead of
+    /// O(path_len * rank), which matters when exact verification enumerates many substitutions.
+    pub fn crf_substituted_edge_score(
+        &self,
+        conversion: &Conversion,
+        top_crf: f32,
+        top_path: &[u32],
+        at: usize,
+        replacement: &[u32],
+    ) -> f32 {
+        if top_path.is_empty() || replacement.is_empty() || at >= top_path.len() {
+            return 0.0;
+        }
+        let dim = conversion.rank;
+        if dim == 0 {
+            return 0.0;
+        }
+        let edge_count = conversion.phi.len();
+        if top_path.iter().chain(replacement.iter()).any(|&e| e as usize >= edge_count) {
+            return 0.0;
+        }
+        let scale = 1.0 / (dim as f32).sqrt();
+        let dot = crate::kbest::dot;
+        let left = |e: usize| &conversion.left[e * dim..(e + 1) * dim];
+        let right = |e: usize| &conversion.right[e * dim..(e + 1) * dim];
+        let bos_score = |e: usize| dot(right(e), self.backend.bos()) * scale;
+        let eos_score = |e: usize| dot(left(e), self.backend.eos()) * scale;
+        let transition = |from: usize, to: usize| dot(left(from), right(to)) * scale;
+
+        let original = top_path[at] as usize;
+        let mut old_terms = conversion.phi[original];
+        if at > 0 {
+            old_terms += transition(top_path[at - 1] as usize, original);
+        } else {
+            old_terms += bos_score(original);
+        }
+        if at + 1 < top_path.len() {
+            old_terms += transition(original, top_path[at + 1] as usize);
+        } else {
+            old_terms += eos_score(original);
+        }
+
+        let first = replacement[0] as usize;
+        let last = replacement[replacement.len() - 1] as usize;
+        let mut new_terms: f32 = replacement.iter().map(|&e| conversion.phi[e as usize]).sum();
+        if at > 0 {
+            new_terms += transition(top_path[at - 1] as usize, first);
+        } else {
+            new_terms += bos_score(first);
+        }
+        for pair in replacement.windows(2) {
+            new_terms += transition(pair[0] as usize, pair[1] as usize);
+        }
+        if at + 1 < top_path.len() {
+            new_terms += transition(last, top_path[at + 1] as usize);
+        } else {
+            new_terms += eos_score(last);
+        }
+
+        top_crf - old_terms + new_terms
+    }
+
     /// Computes the preserved personalization bonus for a full candidate `path` during Tier-3 exact
     /// verification so user lexicon words (`1.15x`), confirmed history (`0.65x`), and active explicit
     /// writing-style choices (`+12.0` for `style_sensitive` edges on the Pruner's 1-best path) are not
@@ -1900,13 +2022,21 @@ impl<B: Backend> Engine<B> {
     pub fn fuse_dag_lm(&self, conversion: &mut Conversion, lm_bos: &[f32], lm_unary: &[f32], lm_eos: &[f32],
                        trans_from: &[u32], trans_to: &[u32], trans_score: &[f32], pruner_weight: f32, k: usize)
                        -> Result<Vec<Candidate>> {
+        self.fuse_dag_lm_with_provenance(conversion, lm_bos, lm_unary, lm_eos, trans_from, trans_to, trans_score, pruner_weight, k)
+            .map(|(candidates, _)| candidates)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fuse_dag_lm_with_provenance(&self, conversion: &mut Conversion, lm_bos: &[f32], lm_unary: &[f32], lm_eos: &[f32],
+                       trans_from: &[u32], trans_to: &[u32], trans_score: &[f32], pruner_weight: f32, k: usize)
+                       -> Result<(Vec<Candidate>, Vec<bool>)> {
         let Some(dag) = conversion.pruned_dag.as_ref() else {
-            return Ok(conversion.candidates.clone());
+            return Ok((conversion.candidates.clone(), vec![false; conversion.candidates.len()]));
         };
         let d = dag.edges.len();
         let n = conversion.length;
         if d == 0 || n == 0 || k == 0 {
-            return Ok(conversion.candidates.clone());
+            return Ok((conversion.candidates.clone(), vec![false; conversion.candidates.len()]));
         }
         if lm_bos.len() != d || lm_unary.len() != d || lm_eos.len() != d {
             return Err(invalid("lm_bos, lm_unary, and lm_eos must match pruned DAG edge count"));
@@ -2204,7 +2334,13 @@ impl<B: Backend> Engine<B> {
             }
         }
 
+        if out.is_empty() {
+            return Ok((conversion.candidates.clone(), vec![false; conversion.candidates.len()]));
+        }
+
         // Preserve any English or user-word candidates from the initial Pruner conversion not already in top K.
+        // Their scores are ordering placeholders, not fused DAG-LM measurements.
+        let measured_count = out.len();
         let floor = out.last().map_or(0.0, |(_, s, _)| *s) - 1.0;
         for (idx, prev) in conversion.candidates.iter().enumerate() {
             if prev.user {
@@ -2216,11 +2352,10 @@ impl<B: Backend> Engine<B> {
             }
         }
 
-        if !out.is_empty() {
-            conversion.candidates = rank(conversion, out, &user_texts);
-            conversion.rewrite_closing_brackets();
-        }
-        Ok(conversion.candidates.clone())
+        let (ranked, mut measured) = rank_with_provenance(conversion, out, &user_texts, measured_count);
+        conversion.candidates = ranked;
+        conversion.rewrite_closing_brackets_with_provenance(&mut measured);
+        Ok((conversion.candidates.clone(), measured))
     }
 
     /// Fixes the user's word over lattice positions [start, end): only the registered edges inside the span stay (the
@@ -2734,18 +2869,27 @@ fn surely_adjective(edges: &[Edge], by_span: &FxHashMap<(u16, u16), Vec<usize>>,
 /// typed, and if it writes one of the user's words (or its text is one a path through the user's words writes:
 /// `user_texts`).
 fn rank(conversion: &Conversion, tops: Tops, user_texts: &FxHashSet<String>) -> Vec<Candidate> {
+    let measured_count = tops.len();
+    rank_with_provenance(conversion, tops, user_texts, measured_count).0
+}
+
+fn rank_with_provenance(conversion: &Conversion, tops: Tops, user_texts: &FxHashSet<String>, measured_count: usize) -> (Vec<Candidate>, Vec<bool>) {
     let english = |path: &[u32]| path.iter().any(|&e| conversion.words.get(e as usize) == Some(&true));
     let user = |text: &str, path: &[u32]| {
         path.iter().any(|&e| conversion.user.get(e as usize) == Some(&true)) || user_texts.contains(text)
     };
-    let mut candidates: Vec<Candidate> = tops
+    let mut candidates: Vec<(Candidate, bool)> = tops
         .into_iter()
-        .map(|(text, score, path)| Candidate {
-            user: user(&text, &path), text, score, english: english(&path), path, partial: false, sign: false,
+        .enumerate()
+        .map(|(i, (text, score, path))| {
+            let candidate = Candidate {
+                user: user(&text, &path), text, score, english: english(&path), path, partial: false, sign: false,
+            };
+            (candidate, i < measured_count)
         })
         .collect();
-    candidates.sort_by(|a, b| b.score.total_cmp(&a.score)); // stable
-    candidates
+    candidates.sort_by(|a, b| b.0.score.total_cmp(&a.0.score)); // stable
+    candidates.into_iter().unzip()
 }
 
 #[cfg(test)]
@@ -4495,4 +4639,87 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn preserved_english_candidates_are_not_reported_as_fused_measurements() {
+        let mut engine = english_engine();
+        let mut conversion = open_keys(&mut engine, "github");
+        let d = conversion.pruned_dag.as_ref().unwrap().edges.len();
+        let lm_bos = vec![0.0; d];
+        let lm_eos = vec![0.0; d];
+        let mut lm_unary = vec![0.0; d];
+        for (a, &edge) in conversion.pruned_dag.as_ref().unwrap().edges.iter().enumerate() {
+            if conversion.words.get(edge as usize).copied().unwrap_or(false) {
+                lm_unary[a] = -100.0;
+            }
+        }
+        let mut trans_from = Vec::new();
+        let mut trans_to = Vec::new();
+        let mut trans_score = Vec::new();
+        for from in 0..d as u32 {
+            for to in 0..d as u32 {
+                trans_from.push(from);
+                trans_to.push(to);
+                trans_score.push(0.0);
+            }
+        }
+        let (candidates, measured) = engine
+            .fuse_dag_lm_with_provenance(
+                &mut conversion,
+                &lm_bos,
+                &lm_unary,
+                &lm_eos,
+                &trans_from,
+                &trans_to,
+                &trans_score,
+                1.0,
+                2,
+            )
+            .unwrap();
+        assert_eq!(candidates.len(), measured.len());
+        assert!(measured.iter().any(|&m| m));
+        for text in ["GitHub", "github"] {
+            let at = candidates.iter().position(|c| c.text == text).unwrap_or_else(|| panic!("{text} is preserved"));
+            assert!(!measured[at], "{text} has an ordering placeholder score");
+        }
+        let first_unmeasured = measured.iter().position(|&m| !m).unwrap();
+        assert!(measured[..first_unmeasured].iter().all(|&m| m));
+        assert!(measured[first_unmeasured..].iter().all(|&m| !m));
+    }
+
+    #[test]
+    fn bracket_rewrite_keeps_fused_provenance_aligned() {
+        let mut engine = engine();
+        let mut conversion = engine.open("", "『かんじ」", 10).unwrap();
+        let d = conversion.pruned_dag.as_ref().unwrap().edges.len();
+        let lm_bos = vec![0.0; d];
+        let lm_unary = vec![0.0; d];
+        let lm_eos = vec![0.0; d];
+        let mut trans_from = Vec::new();
+        let mut trans_to = Vec::new();
+        let mut trans_score = Vec::new();
+        for from in 0..d as u32 {
+            for to in 0..d as u32 {
+                trans_from.push(from);
+                trans_to.push(to);
+                trans_score.push(0.0);
+            }
+        }
+        let (candidates, measured) = engine
+            .fuse_dag_lm_with_provenance(
+                &mut conversion,
+                &lm_bos,
+                &lm_unary,
+                &lm_eos,
+                &trans_from,
+                &trans_to,
+                &trans_score,
+                1.0,
+                20,
+            )
+            .unwrap();
+        assert_eq!(candidates.len(), measured.len());
+        assert_eq!(candidates.iter().filter(|c| c.text == "『漢字』").count(), 1, "{candidates:?}");
+    }
+
 }

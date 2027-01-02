@@ -1074,6 +1074,12 @@ pub struct ThreeTierOutput {
     /// Mapping from each index in `candidates` to its index in `Conversion::candidates()` (for segment editing after
     /// Tier-3 reranking). `None` means identity (`i -> i`).
     pub order: Option<Vec<usize>>,
+    /// Number of candidates rescored by exact verification; they are emitted before unverified candidates.
+    pub exact_count: usize,
+    /// For each candidate in `Conversion::candidates()`, whether `score` is the fused DAG-LM score measured for
+    /// that candidate's own path. Injected substitution candidates inherit or receive a placeholder score, so
+    /// their entries are false.
+    pub fused_score_measured: Vec<bool>,
     pub fwd_time: Duration,
     pub rev_time: Duration,
     pub fuse_time: Duration,
@@ -1097,6 +1103,8 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
         return Ok(ThreeTierOutput {
             candidates: Vec::new(),
             order: None,
+            exact_count: 0,
+            fused_score_measured: Vec::new(),
             fwd_time: Duration::ZERO,
             rev_time: Duration::ZERO,
             fuse_time: Duration::ZERO,
@@ -1128,6 +1136,8 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
         return Ok(ThreeTierOutput {
             candidates: cands,
             order: None,
+            exact_count: 0,
+            fused_score_measured: vec![false; conv.candidates().len()],
             fwd_time: Duration::ZERO,
             rev_time: Duration::ZERO,
             fuse_time: Duration::ZERO,
@@ -1257,11 +1267,13 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
                      fwd_time: &mut Duration,
                      rev_time: &mut Duration,
                      lm: &mut L|
-     -> Result<(Vec<Candidate>, Option<Vec<usize>>)> {
+     -> Result<(Vec<Candidate>, Option<Vec<usize>>, usize, Vec<bool>)> {
         if bi_fused.len() < 2 || bi_fused[0].user {
+            let measured = vec![true; bi_fused.len()];
             bi_fused.truncate(limit);
-            return Ok((bi_fused, None));
+            return Ok((bi_fused, None, 0, measured));
         }
+        let mut fused_score_measured = vec![true; bi_fused.len()];
         let cap_n = bi_fused.len().min(eff_max_finalists.max(2));
         let top_score = bi_fused[0].score;
         let mut n = 2usize;
@@ -1503,17 +1515,30 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
                     // K-best spellings past the finalists move down, and no spelling appears twice.
                     // If fewer substitutions survive validation than the reserve, refill the exact
                     // pool with the next fused spellings rather than leaving verification slots empty.
-                    let mut tail = bi_fused.split_off(n);
-                    tail.retain(|c| !seen.contains(&c.text));
+                    let tail = bi_fused.split_off(n);
+                    let tail_measured = fused_score_measured.split_off(n);
+                    let mut kept_tail = Vec::with_capacity(tail.len());
+                    let mut kept_tail_measured = Vec::with_capacity(tail.len());
+                    for (candidate, measured) in tail.into_iter().zip(tail_measured) {
+                        if !seen.contains(&candidate.text) {
+                            kept_tail.push(candidate);
+                            kept_tail_measured.push(measured);
+                        }
+                    }
                     let refill = verification_finalists
                         .saturating_sub(n + injected.len())
                         .min(fused_n - n)
-                        .min(tail.len());
-                    let refill: Vec<_> = tail.drain(..refill).collect();
+                        .min(kept_tail.len());
+                    let refill_measured: Vec<_> = kept_tail_measured.drain(..refill).collect();
+                    let refill: Vec<_> = kept_tail.drain(..refill).collect();
+                    let injected_len = injected.len();
                     bi_fused.extend(injected);
+                    fused_score_measured.extend(std::iter::repeat(false).take(injected_len));
                     bi_fused.extend(refill);
+                    fused_score_measured.extend(refill_measured);
                     n = bi_fused.len();
-                    bi_fused.extend(tail);
+                    bi_fused.extend(kept_tail);
+                    fused_score_measured.extend(kept_tail_measured);
                     // They are the conversion's candidates too: the caller splits and edits them by `order`.
                     conv.set_candidates(bi_fused.clone());
                 } else {
@@ -1587,10 +1612,10 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
         }
         out.truncate(limit);
         order.truncate(limit);
-        Ok((out, Some(order)))
+        Ok((out, Some(order), n, fused_score_measured))
     };
 
-    let (candidates, order) = if has_rev && cfg.rev_gate.is_finite() {
+    let (candidates, order, exact_count, fused_score_measured) = if has_rev && cfg.rev_gate.is_finite() {
         let fwd_fused = run_fuse(conv, &sub_pot, &mut fuse_time)?;
         let fwd_margin = if fwd_fused.len() >= 2 {
             fwd_fused[0].score - fwd_fused[1].score
@@ -1619,14 +1644,16 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
             if has_exact && bi_margin < cfg.verify_gate {
                 run_tier3(conv, bi_fused, &mut fwd_time, &mut rev_time, lm)?
             } else {
+                let measured = vec![true; bi_fused.len()];
                 let mut out = bi_fused;
                 out.truncate(limit);
-                (out, None)
+                (out, None, 0, measured)
             }
         } else {
+            let measured = vec![true; fwd_fused.len()];
             let mut out = fwd_fused;
             out.truncate(limit);
-            (out, None)
+            (out, None, 0, measured)
         }
     } else {
         if has_rev {
@@ -1650,15 +1677,18 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
         if has_exact && bi_margin < cfg.verify_gate {
             run_tier3(conv, bi_fused, &mut fwd_time, &mut rev_time, lm)?
         } else {
+            let measured = vec![true; bi_fused.len()];
             let mut out = bi_fused;
             out.truncate(limit);
-            (out, None)
+            (out, None, 0, measured)
         }
     };
 
     Ok(ThreeTierOutput {
         candidates,
         order,
+        exact_count,
+        fused_score_measured,
         fwd_time,
         rev_time,
         fuse_time,

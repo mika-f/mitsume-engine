@@ -849,8 +849,8 @@ pub struct DetailedConversion {
     pub order: Option<Vec<usize>>,
     /// Number of candidates rescored by exact verification; they are emitted before unverified candidates.
     pub exact_count: usize,
-    /// Whether each pre-rerank candidate in `conversion.candidates()` has a fused DAG-LM score
-    /// measured for that candidate's own path.
+    /// Whether each pre-rerank candidate in `conversion.candidates()` has a fused DAG-LM score measured for that
+    /// candidate's own path. Injected substitutions and preserved English/user fallback entries are false.
     pub fused_score_measured: Vec<bool>,
 }
 

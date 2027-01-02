@@ -1998,13 +1998,21 @@ impl<B: Backend> Engine<B> {
     pub fn fuse_dag_lm(&self, conversion: &mut Conversion, lm_bos: &[f32], lm_unary: &[f32], lm_eos: &[f32],
                        trans_from: &[u32], trans_to: &[u32], trans_score: &[f32], pruner_weight: f32, k: usize)
                        -> Result<Vec<Candidate>> {
+        self.fuse_dag_lm_with_provenance(conversion, lm_bos, lm_unary, lm_eos, trans_from, trans_to, trans_score, pruner_weight, k)
+            .map(|(candidates, _)| candidates)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fuse_dag_lm_with_provenance(&self, conversion: &mut Conversion, lm_bos: &[f32], lm_unary: &[f32], lm_eos: &[f32],
+                       trans_from: &[u32], trans_to: &[u32], trans_score: &[f32], pruner_weight: f32, k: usize)
+                       -> Result<(Vec<Candidate>, Vec<bool>)> {
         let Some(dag) = conversion.pruned_dag.as_ref() else {
-            return Ok(conversion.candidates.clone());
+            return Ok((conversion.candidates.clone(), vec![false; conversion.candidates.len()]));
         };
         let d = dag.edges.len();
         let n = conversion.length;
         if d == 0 || n == 0 || k == 0 {
-            return Ok(conversion.candidates.clone());
+            return Ok((conversion.candidates.clone(), vec![false; conversion.candidates.len()]));
         }
         if lm_bos.len() != d || lm_unary.len() != d || lm_eos.len() != d {
             return Err(invalid("lm_bos, lm_unary, and lm_eos must match pruned DAG edge count"));
@@ -2302,7 +2310,13 @@ impl<B: Backend> Engine<B> {
             }
         }
 
+        if out.is_empty() {
+            return Ok((conversion.candidates.clone(), vec![false; conversion.candidates.len()]));
+        }
+
         // Preserve any English or user-word candidates from the initial Pruner conversion not already in top K.
+        // Their scores are ordering placeholders, not fused DAG-LM measurements.
+        let measured_count = out.len();
         let floor = out.last().map_or(0.0, |(_, s, _)| *s) - 1.0;
         for (idx, prev) in conversion.candidates.iter().enumerate() {
             if prev.user {
@@ -2314,11 +2328,10 @@ impl<B: Backend> Engine<B> {
             }
         }
 
-        if !out.is_empty() {
-            conversion.candidates = rank(conversion, out, &user_texts);
-            conversion.rewrite_closing_brackets();
-        }
-        Ok(conversion.candidates.clone())
+        let (ranked, measured) = rank_with_provenance(conversion, out, &user_texts, measured_count);
+        conversion.candidates = ranked;
+        conversion.rewrite_closing_brackets();
+        Ok((conversion.candidates.clone(), measured))
     }
 
     /// Fixes the user's word over lattice positions [start, end): only the registered edges inside the span stay (the
@@ -2832,18 +2845,27 @@ fn surely_adjective(edges: &[Edge], by_span: &FxHashMap<(u16, u16), Vec<usize>>,
 /// typed, and if it writes one of the user's words (or its text is one a path through the user's words writes:
 /// `user_texts`).
 fn rank(conversion: &Conversion, tops: Tops, user_texts: &FxHashSet<String>) -> Vec<Candidate> {
+    let measured_count = tops.len();
+    rank_with_provenance(conversion, tops, user_texts, measured_count).0
+}
+
+fn rank_with_provenance(conversion: &Conversion, tops: Tops, user_texts: &FxHashSet<String>, measured_count: usize) -> (Vec<Candidate>, Vec<bool>) {
     let english = |path: &[u32]| path.iter().any(|&e| conversion.words.get(e as usize) == Some(&true));
     let user = |text: &str, path: &[u32]| {
         path.iter().any(|&e| conversion.user.get(e as usize) == Some(&true)) || user_texts.contains(text)
     };
-    let mut candidates: Vec<Candidate> = tops
+    let mut candidates: Vec<(Candidate, bool)> = tops
         .into_iter()
-        .map(|(text, score, path)| Candidate {
-            user: user(&text, &path), text, score, english: english(&path), path, partial: false, sign: false,
+        .enumerate()
+        .map(|(i, (text, score, path))| {
+            let candidate = Candidate {
+                user: user(&text, &path), text, score, english: english(&path), path, partial: false, sign: false,
+            };
+            (candidate, i < measured_count)
         })
         .collect();
-    candidates.sort_by(|a, b| b.score.total_cmp(&a.score)); // stable
-    candidates
+    candidates.sort_by(|a, b| b.0.score.total_cmp(&a.0.score)); // stable
+    candidates.into_iter().unzip()
 }
 
 #[cfg(test)]
@@ -4593,4 +4615,52 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn preserved_english_candidates_are_not_reported_as_fused_measurements() {
+        let mut engine = english_engine();
+        let mut conversion = open_keys(&mut engine, "github");
+        let d = conversion.pruned_dag.as_ref().unwrap().edges.len();
+        let lm_bos = vec![0.0; d];
+        let lm_eos = vec![0.0; d];
+        let mut lm_unary = vec![0.0; d];
+        for (a, &edge) in conversion.pruned_dag.as_ref().unwrap().edges.iter().enumerate() {
+            if conversion.words.get(edge as usize).copied().unwrap_or(false) {
+                lm_unary[a] = -100.0;
+            }
+        }
+        let mut trans_from = Vec::new();
+        let mut trans_to = Vec::new();
+        let mut trans_score = Vec::new();
+        for from in 0..d as u32 {
+            for to in 0..d as u32 {
+                trans_from.push(from);
+                trans_to.push(to);
+                trans_score.push(0.0);
+            }
+        }
+        let (candidates, measured) = engine
+            .fuse_dag_lm_with_provenance(
+                &mut conversion,
+                &lm_bos,
+                &lm_unary,
+                &lm_eos,
+                &trans_from,
+                &trans_to,
+                &trans_score,
+                1.0,
+                2,
+            )
+            .unwrap();
+        assert_eq!(candidates.len(), measured.len());
+        assert!(measured.iter().any(|&m| m));
+        for text in ["GitHub", "github"] {
+            let at = candidates.iter().position(|c| c.text == text).unwrap_or_else(|| panic!("{text} is preserved"));
+            assert!(!measured[at], "{text} has an ordering placeholder score");
+        }
+        let first_unmeasured = measured.iter().position(|&m| !m).unwrap();
+        assert!(measured[..first_unmeasured].iter().all(|&m| m));
+        assert!(measured[first_unmeasured..].iter().all(|&m| !m));
+    }
+
 }

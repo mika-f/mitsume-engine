@@ -1077,8 +1077,8 @@ pub struct ThreeTierOutput {
     /// Number of candidates rescored by exact verification; they are emitted before unverified candidates.
     pub exact_count: usize,
     /// For each candidate in `Conversion::candidates()`, whether `score` is the fused DAG-LM score measured for
-    /// that candidate's own path. Injected substitution candidates inherit or receive a placeholder score, so
-    /// their entries are false.
+    /// that candidate's own path. Injected substitutions and preserved English/user fallback entries use inherited
+    /// or ordering placeholder scores, so their entries are false.
     pub fused_score_measured: Vec<bool>,
     pub fwd_time: Duration,
     pub rev_time: Duration,
@@ -1243,11 +1243,11 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
     let has_rev = lm.has_reverse() && eff_rw != 0.0;
     let has_exact = cfg.verify_gate > 0.0;
 
-    let run_fuse = |conv: &mut Conversion, pot: &DagPotentials, fuse_time: &mut Duration| -> Result<Vec<Candidate>> {
+    let run_fuse = |conv: &mut Conversion, pot: &DagPotentials, fuse_time: &mut Duration| -> Result<(Vec<Candidate>, Vec<bool>)> {
         let lifted = (bridge_cut > 0 && bridge_cut < lattice_len).then(|| lift_potentials(pot));
         let pot = lifted.as_ref().unwrap_or(pot);
         let tf = Instant::now();
-        let res = engine.fuse_dag_lm(
+        let res = engine.fuse_dag_lm_with_provenance(
             conv,
             &pot.bos,
             &pot.unary,
@@ -1264,16 +1264,15 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
 
     let run_tier3 = |conv: &mut Conversion,
                      mut bi_fused: Vec<Candidate>,
+                     mut fused_score_measured: Vec<bool>,
                      fwd_time: &mut Duration,
                      rev_time: &mut Duration,
                      lm: &mut L|
      -> Result<(Vec<Candidate>, Option<Vec<usize>>, usize, Vec<bool>)> {
         if bi_fused.len() < 2 || bi_fused[0].user {
-            let measured = vec![true; bi_fused.len()];
             bi_fused.truncate(limit);
-            return Ok((bi_fused, None, 0, measured));
+            return Ok((bi_fused, None, 0, fused_score_measured));
         }
-        let mut fused_score_measured = vec![true; bi_fused.len()];
         let cap_n = bi_fused.len().min(eff_max_finalists.max(2));
         let top_score = bi_fused[0].score;
         let mut n = 2usize;
@@ -1612,11 +1611,12 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
         }
         out.truncate(limit);
         order.truncate(limit);
-        Ok((out, Some(order), n, fused_score_measured))
+        let exact_count = n.min(out.len());
+        Ok((out, Some(order), exact_count, fused_score_measured))
     };
 
     let (candidates, order, exact_count, fused_score_measured) = if has_rev && cfg.rev_gate.is_finite() {
-        let fwd_fused = run_fuse(conv, &sub_pot, &mut fuse_time)?;
+        let (fwd_fused, fwd_measured) = run_fuse(conv, &sub_pot, &mut fuse_time)?;
         let fwd_margin = if fwd_fused.len() >= 2 {
             fwd_fused[0].score - fwd_fused[1].score
         } else {
@@ -1635,25 +1635,23 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
             rev_time += tr.elapsed();
             sub_pot.add_reverse(&rpot, eff_rw);
 
-            let bi_fused = run_fuse(conv, &sub_pot, &mut fuse_time)?;
+            let (bi_fused, bi_measured) = run_fuse(conv, &sub_pot, &mut fuse_time)?;
             let bi_margin = if bi_fused.len() >= 2 {
                 bi_fused[0].score - bi_fused[1].score
             } else {
                 f32::INFINITY
             };
             if has_exact && bi_margin < cfg.verify_gate {
-                run_tier3(conv, bi_fused, &mut fwd_time, &mut rev_time, lm)?
+                run_tier3(conv, bi_fused, bi_measured, &mut fwd_time, &mut rev_time, lm)?
             } else {
-                let measured = vec![true; bi_fused.len()];
                 let mut out = bi_fused;
                 out.truncate(limit);
-                (out, None, 0, measured)
+                (out, None, 0, bi_measured)
             }
         } else {
-            let measured = vec![true; fwd_fused.len()];
             let mut out = fwd_fused;
             out.truncate(limit);
-            (out, None, 0, measured)
+            (out, None, 0, fwd_measured)
         }
     } else {
         if has_rev {
@@ -1668,19 +1666,18 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
             rev_time += tr.elapsed();
             sub_pot.add_reverse(&rpot, eff_rw);
         }
-        let bi_fused = run_fuse(conv, &sub_pot, &mut fuse_time)?;
+        let (bi_fused, bi_measured) = run_fuse(conv, &sub_pot, &mut fuse_time)?;
         let bi_margin = if bi_fused.len() >= 2 {
             bi_fused[0].score - bi_fused[1].score
         } else {
             f32::INFINITY
         };
         if has_exact && bi_margin < cfg.verify_gate {
-            run_tier3(conv, bi_fused, &mut fwd_time, &mut rev_time, lm)?
+            run_tier3(conv, bi_fused, bi_measured, &mut fwd_time, &mut rev_time, lm)?
         } else {
-            let measured = vec![true; bi_fused.len()];
             let mut out = bi_fused;
             out.truncate(limit);
-            (out, None, 0, measured)
+            (out, None, 0, bi_measured)
         }
     };
 
@@ -1785,6 +1782,8 @@ mod tests {
             let fused = run_three_tier(&engine, &mut conversion, "", limit, ThreeTierConfig::default(),
                                        &mut ForwardDagCache::default(), &mut FakeLm { vocab: vocab() }).unwrap();
             assert!(fused.candidates[0].text.contains("感じ変換"), "{:?}", fused.candidates[0].text);
+            assert!(fused.exact_count <= fused.candidates.len(), "limit {limit}: exact count past returned candidates");
+            assert_eq!(fused.fused_score_measured.len(), conversion.candidates().len(), "limit {limit}");
             let texts: std::collections::HashSet<&str> = fused.candidates.iter().map(|c| c.text.as_str()).collect();
             assert_eq!(texts.len(), fused.candidates.len(), "limit {limit}: a spelling is there twice");
             for (i, candidate) in fused.candidates.iter().enumerate() {

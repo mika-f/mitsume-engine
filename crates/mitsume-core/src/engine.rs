@@ -780,8 +780,19 @@ impl Conversion {
     /// Rewrites closing-bracket edges (`」` / `）`) in every whole candidate to match the innermost unmatched opening
     /// bracket from `context_brackets` and earlier edges in the candidate's own path.
     fn rewrite_closing_brackets(&mut self) {
+        self.rewrite_closing_brackets_inner(None);
+    }
+
+    fn rewrite_closing_brackets_with_provenance(&mut self, provenance: &mut Vec<bool>) {
+        self.rewrite_closing_brackets_inner(Some(provenance));
+    }
+
+    fn rewrite_closing_brackets_inner(&mut self, provenance: Option<&mut Vec<bool>>) {
         if self.candidates.is_empty() || !self.reading.contains(['」', '）']) {
             return;
+        }
+        if let Some(flags) = provenance.as_ref() {
+            assert_eq!(flags.len(), self.candidates.len(), "candidate provenance must align before bracket rewriting");
         }
         let reading_chars: Vec<char> = self.reading.chars().collect();
         let mut candidates = std::mem::take(&mut self.candidates);
@@ -813,7 +824,20 @@ impl Conversion {
         }
         if any_changed {
             let mut seen = FxHashSet::default();
-            candidates.retain(|c| seen.insert(c.text.clone()));
+            if let Some(flags) = provenance {
+                let mut kept_candidates = Vec::with_capacity(candidates.len());
+                let mut kept_flags = Vec::with_capacity(candidates.len());
+                for (candidate, measured) in candidates.into_iter().zip(flags.iter().copied()) {
+                    if seen.insert(candidate.text.clone()) {
+                        kept_candidates.push(candidate);
+                        kept_flags.push(measured);
+                    }
+                }
+                candidates = kept_candidates;
+                *flags = kept_flags;
+            } else {
+                candidates.retain(|c| seen.insert(c.text.clone()));
+            }
         }
         self.candidates = candidates;
     }
@@ -2328,9 +2352,9 @@ impl<B: Backend> Engine<B> {
             }
         }
 
-        let (ranked, measured) = rank_with_provenance(conversion, out, &user_texts, measured_count);
+        let (ranked, mut measured) = rank_with_provenance(conversion, out, &user_texts, measured_count);
         conversion.candidates = ranked;
-        conversion.rewrite_closing_brackets();
+        conversion.rewrite_closing_brackets_with_provenance(&mut measured);
         Ok((conversion.candidates.clone(), measured))
     }
 
@@ -4661,6 +4685,41 @@ mod tests {
         let first_unmeasured = measured.iter().position(|&m| !m).unwrap();
         assert!(measured[..first_unmeasured].iter().all(|&m| m));
         assert!(measured[first_unmeasured..].iter().all(|&m| !m));
+    }
+
+    #[test]
+    fn bracket_rewrite_keeps_fused_provenance_aligned() {
+        let mut engine = engine();
+        let mut conversion = engine.open("", "『かんじ」", 10).unwrap();
+        let d = conversion.pruned_dag.as_ref().unwrap().edges.len();
+        let lm_bos = vec![0.0; d];
+        let lm_unary = vec![0.0; d];
+        let lm_eos = vec![0.0; d];
+        let mut trans_from = Vec::new();
+        let mut trans_to = Vec::new();
+        let mut trans_score = Vec::new();
+        for from in 0..d as u32 {
+            for to in 0..d as u32 {
+                trans_from.push(from);
+                trans_to.push(to);
+                trans_score.push(0.0);
+            }
+        }
+        let (candidates, measured) = engine
+            .fuse_dag_lm_with_provenance(
+                &mut conversion,
+                &lm_bos,
+                &lm_unary,
+                &lm_eos,
+                &trans_from,
+                &trans_to,
+                &trans_score,
+                1.0,
+                20,
+            )
+            .unwrap();
+        assert_eq!(candidates.len(), measured.len());
+        assert_eq!(candidates.iter().filter(|c| c.text == "『漢字』").count(), 1, "{candidates:?}");
     }
 
 }
